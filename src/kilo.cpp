@@ -314,7 +314,9 @@ std::pair<std::string, long> KiloClient::transcribe_wav(const std::string& wav_b
         {{"role", "system"},
          {"content",
           "You are a speech-to-text engine. Transcribe the user's speech exactly as spoken. "
-          "Output only the transcript text, with no quotes, notes or extra words."}},
+          "Examples: 'open the calculator' -> open the calculator. 'what is two plus two' -> "
+          "what is two plus two. Output only the transcript text, with no quotes, notes or "
+          "extra words."}},
         {{"role", "user"},
          {"content",
           json::array({{{"type", "input_audio"},

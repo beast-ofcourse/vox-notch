@@ -17,8 +17,9 @@ Anything spoken mid-task is queued and runs right after the current task.
   open and can pick visible labels directly.
 - **Always listening:** capture never stops for a task; speech heard while a
   task runs is queued and executed next, with no restart gap.
-- **Direct audio:** the utterance WAV goes straight to the model with the tool
-  schema — no separate speech-to-text call.
+- **Voice → text:** the utterance is transcribed first, then planned by the
+  same text agent the eval covers (falls back to sending audio directly if
+  transcription fails).
 - **Visible:** the cursor animates across the screen before every click; typing
   and shortcuts use real `/dev/uinput` devices.
 - **Local vision:** screen capture and OCR stay on-device; only the utterance
@@ -148,8 +149,9 @@ Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
   capture thread; an energy VAD with adaptive noise floor segments utterances
   and pushes them into a small FIFO while a worker thread runs tasks one by
   one. Speech during a task is kept and runs immediately after the current one.
-- **Brain:** each request carries the OCR screen snapshot (before the audio for
-  voice requests; alongside the task text for typed requests), plus the tool
+- **Brain:** each request carries the OCR screen snapshot alongside the task
+  text (voice utterances are transcribed first; failed transcription falls
+  back to sending the audio), plus the tool
   schema and `reasoning: {enabled: false}` over one reusable HTTP connection.
   Responses stream as SSE; each tool call executes as soon as its arguments
   complete, so actions overlap the rest of the model reply. Actions and the

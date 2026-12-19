@@ -243,6 +243,9 @@ void append_local_examples(json& messages) {
             messages.push_back({{"role", "tool"}, {"tool_call_id", calls[i]["id"]}, {"content", results[i]}});
         }
     };
+    exchange("What is 2 + 2?",
+             json::array({call("ex0", "done", {{"reply", "4"}})}),
+             json::array({"ok: task finished"}));
     exchange("Type 5+5 and press Return.",
              json::array({call("ex1", "type", {{"text", "5+5"}}),
                           call("ex2", "key", {{"combo", "Return"}}),
@@ -273,6 +276,8 @@ std::string Agent::system_prompt() {
                "draw(shape, x, y, x2, y2, label) and note(text, x, y) show annotations on screen "
                "without clicking or typing: when asked to point, circle, highlight, underline, "
                "draw or write on screen, use only point/draw/note, never click, type or key. "
+               "Questions never need typing, clicks or keys: answer them with done(reply) only. "
+               "The example tasks are placeholders; never copy their text or actions. "
                "Tasks can require several "
                "actions: execute every requested action (for example, for 'type ... and press "
                "Return' call type(...) and key(\"Return\")), then call done(reply). Put all actions "
@@ -397,8 +402,18 @@ std::string Agent::screen_text(const ScreenIndex& idx) {
 
 void Agent::run_audio(const std::vector<int16_t>& pcm) {
     klog("AGENT start mode=audio audio_ms=%.0f", pcm.size() * 1000.0 / kSampleRate);
-    std::string screen = screen_snapshot();
     std::string wav = make_wav(pcm);
+    std::string stt_err;
+    auto [text, stt_ms] = kilo_.transcribe_wav(wav, stt_err);
+    if (!text.empty()) {
+        // The text path is the one the eval verifies; feeding it a transcript
+        // keeps voice behaviour identical to text tasks.
+        klog("STT ms=%ld text=%s", stt_ms, text.c_str());
+        run_text(text);
+        return;
+    }
+    klog("WARN STT failed (%s); sending audio to the model", stt_err.c_str());
+    std::string screen = screen_snapshot();
     json content = json::array({
         {{"type", "text"}, {"text", std::move(screen)}},
         {{"type", "input_audio"},

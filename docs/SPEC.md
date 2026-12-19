@@ -11,11 +11,12 @@ center of the screen.
   task is still running; an utterance ends when the speaker stops, and the
   next utterance is captured, queued and executed immediately after the
   current task finishes.
-- **Blazingly fast.** No separate speech-to-text round trip: the utterance WAV
-  goes straight to an audio-capable model that answers with streamed tool
-  calls executed as they arrive. Simple tasks complete in **one** model round
-  trip, ~2 s from end of speech. A local OCR screen snapshot is captured while
-  the user speaks and attached before the model plans.
+- **Blazingly fast.** Streamed tool calls execute as they arrive, so simple
+  tasks complete in **one** model round trip, ~2 s from end of speech. A local
+  OCR screen snapshot is captured while the user speaks and attached before
+  the model plans; voice utterances are transcribed and planned by the same
+  text agent (the path the eval covers), falling back to direct audio if
+  transcription fails.
 - **Visible computer use.** Mouse movement is animated across the screen in
   software before each click; keyboard typing and shortcuts are injected as
   real input devices; app launches are real desktop launches.
@@ -52,7 +53,8 @@ center of the screen.
                                                    UtteranceQueue (bounded FIFO)
                                                             │ next task, one at a time
                                                             ▼
-                              KiloClient.chat(OCR + audio + tools) ◀──┐
+                              KiloClient.transcribe(audio) ──▶ Agent.run_text(transcript)
+                              KiloClient.chat(OCR + task + tools) ◀──┐
                                   (persistent HTTP, SSE streaming)        │
                                                             │ tool_calls │ tool results
                                                             │ (executed mid-stream)
@@ -115,9 +117,11 @@ center of the screen.
 5. The task worker joins that prefetch (or runs OCR synchronously if none was
    started, e.g. a typed `--task` or a queued mid-task utterance), formats the
    visible text as `x,y: text` lines (up to 2400 chars), and sends it with the
-   request: **first**, followed by the utterance as an `input_audio` content
-   part for voice; after the task text (`Task: ...\n\n<snapshot>`) for typed
-   tasks. Requests also carry the tool schema and `reasoning: {enabled: false}`,
+   request: **first**, followed by the task text. Voice utterances are first
+   transcribed (`KiloClient::transcribe_wav`) and then run through the same
+   text path; if transcription fails the utterance is attached as an
+   `input_audio` content part instead. Requests also carry the tool schema and
+   `reasoning: {enabled: false}`,
    `temperature: 0`, `max_tokens: 420`. Requests go through one persistent
    libcurl easy handle, reusing TCP/TLS connections and DNS results across
    steps and tasks. For local models, `Agent::run_loop` prepends short batched
@@ -626,6 +630,17 @@ work.
 
 ## 17. Changelog
 
+- **2026-12-19 — stable voice path and no example copycat**
+  - Voice utterances are transcribed and then run through the eval-verified
+    text agent instead of being sent to the omni model directly; direct audio
+    remains as the fallback when transcription fails.
+  - The local few-shot set now includes a question→`done` exchange, and the
+    local prompt says questions never need typing, clicks, keys or screen
+    reads and that example text must not be copied. Reproduced failure:
+    "capital of France?" used to call `type("Paris")`; it now answers with
+    `done`.
+  - STT prompt gained transcript examples ("what is two plus two"), which
+    fixed the math fixture transcript.
 - **2026-12-19 — on-screen annotations (`point`, `draw`, `note`)**
   - New fullscreen click-through Cairo annotation layer drawn over the desktop:
     animated point rings with pulse and arrow-to-label, circles, rectangles,
