@@ -86,6 +86,7 @@ int replay_wav(Agent& agent, UiModel& ui, Vad& vad, const std::string& path) {
         if (ev == Vad::Kind::Started) {
             klog("VAD speech_start");
             ui.set_phase(Phase::Hearing);
+            agent.prefetch_on_speech();
         } else if (ev == Vad::Kind::Ended) {
             auto utt = vad.take_utterance();
             klog("VAD speech_end dur_ms=%.0f", utt.size() * 1000.0 / kSampleRate);
@@ -340,6 +341,7 @@ int main(int argc, char** argv) {
                         if (ev == Vad::Kind::Started) {
                             klog("VAD speech_start");
                             ui.set_phase(Phase::Hearing);
+                            agent.prefetch_on_speech();
                         } else if (ev == Vad::Kind::Ended) {
                             auto utt = vad.take_utterance();
                             klog("VAD speech_end dur_ms=%.0f", utt.size() * 1000.0 / kSampleRate);

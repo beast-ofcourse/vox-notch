@@ -1,6 +1,8 @@
 #pragma once
 
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "config.hpp"
@@ -13,11 +15,17 @@ class Agent {
 public:
     Agent(const Config& cfg, KiloClient& kilo, Input& input, Screen& screen, UiModel& ui)
         : cfg_(cfg), kilo_(kilo), input_(input), screen_(screen), ui_(ui) {}
+    ~Agent();
+    Agent(const Agent&) = delete;
+    Agent& operator=(const Agent&) = delete;
 
+    // Starts a background OCR snapshot while the user is still speaking.
+    void prefetch_on_speech();
     void run_audio(const std::vector<int16_t>& pcm);
     void run_text(const std::string& task);
 
 private:
+    std::string screen_snapshot();
     void run_loop(const json& user_content, const char* mode);
     std::string system_prompt();
     std::string execute_tool(const std::string& name, const json& args, bool& done, std::string& reply);
@@ -28,4 +36,8 @@ private:
     Input& input_;
     Screen& screen_;
     UiModel& ui_;
+    std::mutex pf_mu_;
+    std::thread pf_thread_;
+    bool pf_done_ = true;
+    bool task_active_ = false;
 };

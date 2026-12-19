@@ -176,6 +176,7 @@ bool Screen::save_png(const Shot& shot, const Rect& mask, const std::string& pat
 const ScreenIndex& Screen::index(const Rect& mask, bool fresh) {
     if (cache_valid_ && !fresh) return cache_;
     double t0 = now_ms();
+    cache_valid_ = false;
     cache_ = ScreenIndex{};
     Shot shot;
     if (!capture(shot)) {

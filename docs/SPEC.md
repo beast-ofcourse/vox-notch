@@ -14,7 +14,8 @@ center of the screen.
 - **Blazingly fast.** No separate speech-to-text round trip: the utterance WAV
   goes straight to an audio-capable model that answers with streamed tool
   calls executed as they arrive. Simple tasks complete in **one** model round
-  trip, ~1.5–2.2 s from end of speech.
+  trip, ~2 s from end of speech. A local OCR screen snapshot is captured while
+  the user speaks and attached before the model plans.
 - **Visible computer use.** Mouse movement is animated across the screen in
   software before each click; keyboard typing and shortcuts are injected as
   real input devices; app launches are real desktop launches.
@@ -34,8 +35,8 @@ center of the screen.
 - Windows, macOS, X11-only desktops, GNOME, or multi-monitor layouts.
 - General-purpose chat UI, conversation history, wake-word training.
 - Cloud screenshot upload. Screens are read locally via KWin capture + OCR;
-  no pixels leave the machine. Only the microphone utterance WAV is sent to
-  the gateway (base64 inside the chat request).
+  no pixels leave the machine. Only the microphone utterance WAV (base64
+  inside the chat request) and the local OCR text are sent to the gateway.
 - Being a sandboxed security boundary. The tool acts with the user's desktop
   privileges and can press any key or click anywhere; run it only on a desktop
   you are willing to let it control. The overlay is non-interactive and cannot
@@ -51,7 +52,7 @@ center of the screen.
                                                    UtteranceQueue (bounded FIFO)
                                                             │ next task, one at a time
                                                             ▼
-                                       KiloClient.chat(audio + tools) ◀──┐
+                              KiloClient.chat(OCR + audio + tools) ◀──┐
                                   (persistent HTTP, SSE streaming)        │
                                                             │ tool_calls │ tool results
                                                             │ (executed mid-stream)
@@ -63,8 +64,8 @@ center of the screen.
               launch()          Input (uinput)         Screen (KWin         Overlay (GTK4 +
          gtk-launch/xdg-open  pointer + keyboard    ScreenShot2 + OCR)     gtk4-layer-shell)
                               animated cursor,       tesseract --psm 6      notch pill, polled
-                              keys, type()           prefetched while      from UiModel
-                                                     LLM thinks (per step)
+                              keys, type()           snapshot during       from UiModel
+                                                     speech, attached first
 ```
 
 ### Source layout
@@ -104,22 +105,29 @@ center of the screen.
    Speech captured while a task is still running is queued and starts right
    after that task finishes; the notch switches to `HEARING…` while the next
    utterance is being captured, then `THINKING…`/`ACTING` for the task.
-4. The utterance is wrapped in an in-memory WAV and sent **directly** as an
-   `input_audio` content part to the model, together with the tool schema and
+4. When VAD reports speech start, a background thread captures the screen and
+   runs OCR (`Agent::prefetch_on_speech`), so the snapshot is ready by the time
+   the utterance ends. Utterances spoken mid-task skip prefetch because the
+   running task owns `Screen`.
+5. The task worker joins that prefetch (or runs OCR synchronously if none was
+   started, e.g. a typed `--task` or a queued mid-task utterance), formats the
+   visible text as `x,y: text` lines (up to 2400 chars), and sends it **first**
+   as the request's initial text content. It is followed by the utterance as
+   an `input_audio` content part, or the typed task, plus the tool schema and
    `reasoning: {enabled: false}`, `temperature: 0`, `max_tokens: 420`. Requests
    go through one persistent libcurl easy handle, reusing TCP/TLS connections
    and DNS results across steps and tasks.
-5. Responses stream as SSE. `KiloClient` parses each chunk and dispatches a
+6. Responses stream as SSE. `KiloClient` parses each chunk and dispatches a
    tool call as soon as its arguments form a complete JSON object, so actions
    execute while the rest of the reply is still streaming. Independent calls
    (including the final `done`) are requested in the same reply, so the common
    case is a single gateway round trip. `done(reply)` ends the task and
    displays `reply` in the overlay.
-6. While the model thinks, a background thread speculatively captures the
-   screen and runs OCR on every model round, hiding the ~0.8 s OCR cost for
-   `look`/`click_text` tasks. It is joined before any non-`done` tool runs;
-   answer-only `done` replies display immediately and the prefetch joins in the
-   background before the next queued task starts.
+7. For rounds after the first, a background thread speculatively captures the
+   changed screen and runs OCR while the model thinks, hiding the OCR cost for
+   `look`/`click_text` after actions. It is joined before any non-`done` tool
+   runs; answer-only `done` replies display immediately and the prefetch joins
+   in the background before the next queued task starts.
 
 There is no separate STT call on the fast path. `--stt` exists only as an
 optional diagnostic.
@@ -188,6 +196,9 @@ typing, combinations and Escape on X11 and Qt/KDE apps.
   with confidence ≥ 35 are grouped by `(block, paragraph, line)`, merged into
   lines, and sorted top-to-bottom. The overlay rectangle is painted black
   before OCR so the assistant never reads its own reply.
+- **Initial snapshot**: an OCR pass is prefetched when speech starts and
+  attached to every task's first model request. `click_text` and `look` reuse
+  that cached snapshot while it is valid; any action tool invalidates it.
 - **Matching**: tokens are lowercased alphanumeric; filler words (`the`,
   `button`, `says`, `click`, …) are stripped from the query; lines are scored
   by exact token runs first, then partial token matches, then missing tokens;
@@ -344,13 +355,12 @@ reasoning disabled, gateway over the network.
 | `type` ("hello world 123", 15 chars) | 33–92 ms |
 | Animated click (incl. cursor travel) | 60–170 ms |
 | KWin capture (D-Bus + raw read) | ~20 ms |
-| OCR full screen (`--psm 6`) | 0.76–0.91 s (prefetched under LLM wait) |
+| OCR full screen (`--psm 6`) | 0.66–2.1 s depending on machine load (prefetched while user speaks; later rounds under LLM wait) |
 | Frame encode (ffmpeg PNG/JPEG) | ~90–115 ms |
-| **Voice "Open calculator" → launched + reply** | **1.89 s** end-of-speech → reply (batch: launch + done) |
-| **Voice "What is two plus two?" → reply "4"** | **1.64 s** |
-| **Voice "Type hello world…" → typed + reply** | **2.22 s** |
-| **Voice "Click the button that says PRESS ME" → clicked + reply** | **3.55 s** (two model round trips; OCR hidden by prefetch, click step 68 ms) |
-| **Text "Open calculator and calculate 12 times 8" → KCalc shows 96 + reply** | **1.84 s** (one round trip with 3 batched calls) |
+| **Voice "Open calculator" → launched + reply** | **~4.3–4.8 s** when the model splits launch and done across two round trips; tool execution overlaps streaming |
+| **Voice "What is two plus two?" → reply "4"** | **~1.6 s** |
+| **Voice "Click the button that says PRESS ME" → clicked + reply** | **3.53 s** (two model round trips; OCR snapshot hidden while speaking, click step 62 ms) |
+| **Text "Open calculator and calculate 12 times 8" → KCalc shows 96 + reply** | **~3.9 s** one-shot including ~1.6 s synchronous OCR (2.24 s agent loop; one round trip with 3 batched calls) |
 
 ## 13. Local backend benchmark (llama.cpp, LFM3-Omni-2B)
 
@@ -418,9 +428,9 @@ added only once one of them passes the voice fixtures.
 | Voice launch app | `--once tests/fixtures/open_calculator.wav`, espeak-ng audio via gateway | `launch(calculator)` + `done("Opened calculator.")` in one reply; KCalc process/window observed; overlay screenshot shows reply |
 | Voice typing | xlog2 X11 event logger focused, `--once tests/fixtures/type_hello.wav` | xlog2 log: `KEY keysym=h…d` spelling `hello world`; `type` + `done` batched; total 2.22 s |
 | Voice OCR click | GTK4 fixture window with `PRESS ME` button writing a marker file; `--once click_press_me.wav` | OCR matched `PRESS ME`, animated click at button, marker file written; total 3.55 s |
-| Multi-step text task | `--task "Open calculator and calculate 12 times 8."` | `launch` + `type("12*8")` + `done("96")` in one round trip; screenshot shows KCalc display 96; total 1.84 s |
+| Multi-step text task | `--task "Open calculator and calculate 12 times 8."` | Initial OCR snapshot attached; `launch` + `type("12*8")` + `done("96")` in one round trip; reply "96"; agent loop 2.24 s |
 | Q&A overlay | `--task "What is 2 + 2?"` | `done("4")` in 0.98 s; screenshot shows notch with `4` |
-| Continuous live listening (queued mid-task) | `PULSE_SOURCE=kilo_test.monitor vox-notch`; espeak `open_calculator.wav` followed 100 ms later by `qa_math.wav`, both played while the first task was still running | One process, no capture restart: VAD ended the second utterance at +4709 ms while task 1 was still running (first `AGENT done` at +6581 ms); the queued task started at +6582 ms, 1 ms later, and replied "4" |
+| Continuous live listening (queued mid-task) | `PULSE_SOURCE=kilo_test.monitor vox-notch`; espeak `open_calculator.wav` followed 100 ms later by `qa_math.wav`, both played while the first task was still running | One process, no capture restart: VAD ended the second utterance at +4710 ms while task 1 was still running (first `AGENT done` at +7626 ms); the queued task started at +7626 ms and replied "4". First snapshot was `prefetched_during_speech` |
 | Cursor visibility | KWin capture with `include-cursor: true` after animated click | Cursor arrow visible inside the target X11 window at the clicked coordinates; xlog2 reports root 875,500 for logical 700,400 (×1.25 physical) |
 | Rate-limit handling | Exhaust anonymous free quota | Overlay shows concise limit message; raw error logged |
 | Focus isolation | Overlay shown during typing/click tests | Keyboard/click events land in the targeted window; overlay never takes focus |
@@ -442,9 +452,10 @@ Not yet verified/known limits:
    asks users to sign up for a key (about 2 minutes). Set `KILO_API_KEY` or
    wait for the quota window. A background retry/cooldown indicator could be
    added.
-2. **OCR is slower than capture.** ~0.8 s per full-screen pass; prefetch hides
-   it while the model thinks. A cropped/reduced-resolution fast path or a
-   native OCR library would cut it further. OCR quality depends on contrast and
+2. **OCR is slower than capture.** ~0.7–2.1 s per full-screen pass depending on
+   load; prefetch while the user speaks (and while the model thinks on later
+   rounds) hides most of it. A cropped/reduced-resolution fast path or a native
+   OCR library would cut it further. OCR quality depends on contrast and
    font size (`--psm 6` fixed button labels that `--psm 11` mangled).
 3. **No screen grounding for coordinate clicks without OCR text.** Models must
    use `look`/`click_text`; free vision is unavailable upstream.
@@ -469,6 +480,15 @@ Not yet verified/known limits:
 
 ## 16. Changelog
 
+- **2026-12-19 — screen-first planning**
+  - Every task now starts with a local OCR snapshot attached as the first
+    content part before the model plans. The snapshot is prefetched when VAD
+    detects speech start, so it is ready when speech ends; queued mid-task
+    utterances and typed tasks capture it synchronously.
+  - `click_text`/`look` reuse the valid snapshot cache; action tools still
+    invalidate it. Later agent rounds prefetch OCR of the changed screen while
+    the model thinks, joined before non-`done` tools.
+  - System prompt updated with snapshot rules and a batched arithmetic example.
 - **2026-12-19 — continuous listening and streaming speed pass**
   - Live capture moved to a dedicated thread feeding a bounded
     `UtteranceQueue`; a task worker consumes utterances sequentially while

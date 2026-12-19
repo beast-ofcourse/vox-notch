@@ -190,39 +190,99 @@ std::string action_detail(const std::string& name, const json& args) {
 
 std::string Agent::system_prompt() {
     return "You are the planner of a minimal, ultra-fast voice computer-use assistant on a KDE Plasma "
-           "Wayland desktop. The user's request arrives as speech audio (or text). Act immediately with "
-           "tool calls; never ask for confirmation and never write JSON as plain text.\n"
+           "Wayland desktop. The user's request arrives as speech audio (or text) together with a "
+           "current on-device OCR snapshot of the visible screen. Act immediately with tool calls; "
+           "never ask for confirmation and never write JSON as plain text.\n"
            "Screen: " + std::to_string(screen_.width()) + "x" + std::to_string(screen_.height()) +
            " logical pixels, origin top-left. Keyboard layout: US QWERTY.\n"
            "Rules:\n"
-           "- Questions, facts, math, definitions, explanations and small talk need NO computer action: "
-           "call done(reply) with a short answer and no other tool. Never open apps to answer a question.\n"
-           "- For computer tasks, put the actions AND a final done(reply) call in the SAME reply (calls "
-           "run in order), so the task finishes in one round-trip. Only wait for tool results when a "
-           "later action depends on them (look/click_text results).\n"
-           "- launch(target) opens apps (calculator, terminal, files, browser, settings) or URLs, and "
-           "leaves the new window focused.\n"
-           "- key(combo) sends shortcuts: super, Return, Escape, Tab, alt+Tab, ctrl+l, ctrl+c, ctrl+v, F5. "
-           "type(text) types literal text into the focused window.\n"
-           "- Available apps: calculator (KCalc), terminal (Konsole), files (Dolphin), browser (Brave), "
-           "settings (System Settings).\n"
-           "- click(x,y) moves the cursor visibly to absolute integer pixel coordinates (NOT fractions "
-           "or percentages) and clicks. You cannot see the screen unless you call look() or "
-           "click_text(). Use click_text(\"label\") to click buttons, links or labels by their visible "
-           "text, and look() to read the screen with coordinates before using click(x,y). Never invent "
-           "coordinates.\n"
+           "- The screen snapshot is attached to the request BEFORE you plan and lists visible text "
+           "as 'x,y: text' lines with center coordinates. Use it directly to answer what is shown, "
+           "to choose click_text labels, and to know what is already open.\n"
+           "- Questions, facts, math, definitions, explanations and small talk need NO computer "
+           "action: ignore the screen snapshot, call done(reply) with a short answer and no other "
+           "tool. Never open apps to answer a question.\n"
+           "- For computer tasks, put ALL actions AND a final done(reply) call in the SAME reply "
+           "(calls run in order), so the task finishes in one round-trip. Only wait for tool "
+           "results when a later action truly depends on a fresh screen read (look/click_text "
+           "results).\n"
+           "- launch(target) opens apps (calculator, terminal, files, browser, settings) or URLs, "
+           "and leaves the new window focused.\n"
+           "- key(combo) sends shortcuts: super, Return, Escape, Tab, alt+Tab, ctrl+l, ctrl+c, "
+           "ctrl+v, F5. type(text) types literal text into the focused window.\n"
+           "- Available apps: calculator (KCalc), terminal (Konsole), files (Dolphin), browser "
+           "(Brave), settings (System Settings).\n"
+           "- To click visible text, prefer click_text(\"label\"): it re-checks OCR and clicks the "
+           "matched words. click(x,y) moves the cursor visibly to absolute integer pixel "
+           "coordinates (NOT fractions or percentages). Use snapshot coordinates only when not "
+           "using click_text; never invent coordinates. Call look() only for a fresh screen read "
+           "after the screen changes.\n"
            "- scroll(dy) scrolls at the pointer (positive = down).\n"
            "Examples:\n"
            "User: \"Open calculator\" -> launch(\"calculator\"), done(\"Opened calculator.\")\n"
+           "User: \"Open calculator and calculate 12 times 8\" -> launch(\"calculator\"), type(\"12*8\"), done(\"96\")\n"
            "User: \"Type hello world into the terminal\" -> type(\"hello world\"), done(\"Typed it.\")\n"
            "User: \"What is 2 + 2?\" -> done(\"4\")\n"
            "- Always finish with done(reply); reply is shown to the user in the notch overlay.";
 }
 
+Agent::~Agent() {
+    if (pf_thread_.joinable()) pf_thread_.join();
+}
+
+void Agent::prefetch_on_speech() {
+    std::thread finished;
+    {
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        if (task_active_) return;
+        if (pf_thread_.joinable()) {
+            if (!pf_done_) return;
+            finished = std::move(pf_thread_);
+        }
+    }
+    if (finished.joinable()) finished.join();
+    std::lock_guard<std::mutex> lk(pf_mu_);
+    if (task_active_ || pf_thread_.joinable()) return;
+    pf_done_ = false;
+    pf_thread_ = std::thread([this] {
+        screen_.index(ui_.overlay_rect(), true);
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        pf_done_ = true;
+    });
+}
+
+std::string Agent::screen_snapshot() {
+    std::thread pending;
+    bool had_prefetch = false;
+    {
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        task_active_ = true;
+        if (pf_thread_.joinable()) {
+            pending = std::move(pf_thread_);
+            had_prefetch = true;
+            pf_done_ = true;
+        }
+    }
+    if (pending.joinable()) pending.join();
+
+    const ScreenIndex& idx = screen_.index(ui_.overlay_rect(), !had_prefetch);
+    klog("SCREEN snapshot lines=%zu w=%d h=%d ocr_ms=%ld%s", idx.lines.size(), idx.w, idx.h, idx.ms,
+         had_prefetch ? " prefetched_during_speech" : "");
+    std::string lines = Screen::format_lines(idx, 2400);
+    int w = idx.w > 0 ? idx.w : screen_.width();
+    int h = idx.h > 0 ? idx.h : screen_.height();
+    std::string out = "Current visible screen " + std::to_string(w) + "x" + std::to_string(h) +
+                      " on-device OCR snapshot ('x,y: text' lines with center coordinates):\n";
+    out += lines.empty() ? "(no text detected)" : lines;
+    return out;
+}
+
 void Agent::run_audio(const std::vector<int16_t>& pcm) {
-    std::string wav = make_wav(pcm);
     klog("AGENT start mode=audio audio_ms=%.0f", pcm.size() * 1000.0 / kSampleRate);
+    std::string screen = screen_snapshot();
+    std::string wav = make_wav(pcm);
     json content = json::array({
+        {{"type", "text"}, {"text", std::move(screen)}},
         {{"type", "input_audio"},
          {"input_audio", {{"data", base64_encode(wav.data(), wav.size())}, {"format", "wav"}}}},
     });
@@ -231,7 +291,8 @@ void Agent::run_audio(const std::vector<int16_t>& pcm) {
 
 void Agent::run_text(const std::string& task) {
     klog("AGENT start mode=text");
-    run_loop("Task: " + task, "text");
+    std::string screen = screen_snapshot();
+    run_loop("Task: " + task + "\n\n" + screen, "text");
 }
 
 void Agent::run_loop(const json& user_content, const char* mode) {
@@ -256,9 +317,9 @@ void Agent::run_loop(const json& user_content, const char* mode) {
     };
 
     for (int step = 0; step < cfg_.max_steps; ++step) {
-        // Speculatively OCR the screen while the model is thinking: screen-reading
-        // tasks then skip the ~0.8 s OCR step entirely, on every round trip.
-        start_prefetch();
+        // Step 0 uses the snapshot already attached to the request; later rounds
+        // speculate OCR of the changed screen while the model is thinking.
+        if (step > 0) start_prefetch();
         ui_.set_phase(Phase::Thinking, step == 0 ? "understanding…" : "deciding…");
         json assistant_calls = json::array();
         std::vector<json> tool_messages;
@@ -329,6 +390,10 @@ void Agent::run_loop(const json& user_content, const char* mode) {
     klog("REPLY %s", final_reply.c_str());
     join_prefetch();
     klog("AGENT done mode=%s total_ms=%.0f", mode, now_ms() - t0);
+    {
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        task_active_ = false;
+    }
 }
 
 std::string Agent::launch_target(const std::string& raw) {

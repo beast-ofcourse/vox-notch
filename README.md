@@ -7,19 +7,22 @@ sends each spoken request directly to an audio-capable model, performs real
 mouse and keyboard actions, and shows the reply in a top-center notch overlay.
 Anything spoken mid-task is queued and runs right after the current task.
 
-- **Fast:** ~1.6–2.3 s from end of speech to a completed action for common
+- **Fast:** ~2 s from end of speech to a completed action for common
   tasks; simple tasks finish in a single model round trip. One persistent
   HTTP connection, SSE tool-call streaming (actions start as soon as their
-  JSON arguments arrive), and speculative OCR on every model round keep the
-  path tight.
+  JSON arguments arrive), and an OCR snapshot captured while you speak keep
+  the path tight.
+- **Screen-aware first:** every request carries a fresh on-device OCR snapshot
+  of the visible screen, captured before the model plans, so it knows what is
+  open and can pick visible labels directly.
 - **Always listening:** capture never stops for a task; speech heard while a
   task runs is queued and executed next, with no restart gap.
 - **Direct audio:** the utterance WAV goes straight to the model with the tool
   schema — no separate speech-to-text call.
 - **Visible:** the cursor animates across the screen before every click; typing
   and shortcuts use real `/dev/uinput` devices.
-- **Local vision:** screen capture and OCR stay on-device; screenshots are
-  never uploaded.
+- **Local vision:** screen capture and OCR stay on-device; only the utterance
+  audio and OCR text are sent, never screenshots.
 - **Minimal:** one C++20 binary, vendored JSON header, and dependencies that
   ship with a KDE Plasma desktop.
 
@@ -142,7 +145,8 @@ Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
   capture thread; an energy VAD with adaptive noise floor segments utterances
   and pushes them into a small FIFO while a worker thread runs tasks one by
   one. Speech during a task is kept and runs immediately after the current one.
-- **Brain:** the WAV is sent as `input_audio` with the tool schema and
+- **Brain:** each request starts with the OCR screen snapshot, then the WAV as
+  `input_audio` (or the typed task), plus the tool schema and
   `reasoning: {enabled: false}` over one reusable HTTP connection. Responses
   stream as SSE; each tool call executes as soon as its arguments complete, so
   actions overlap the rest of the model reply. Actions and the final
@@ -150,7 +154,9 @@ Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
 - **Hands:** a virtual pointer and keyboard on `/dev/uinput`; clicks animate
   the cursor smoothly to target coordinates.
 - **Eyes:** KWin ScreenShot2 returns raw RGBA in ~20 ms; OCR runs via `ffmpeg`
-  and `tesseract --psm 6`, prefetched while the model thinks on every round.
+  and `tesseract --psm 6`. The snapshot is prefetched as soon as you start
+  speaking and attached to the first request; later rounds prefetch again
+  while the model thinks.
 - **Face:** a GTK4 + `gtk4-layer-shell` overlay pill on the top-center overlay
   layer that never takes keyboard focus and is masked out of OCR.
 
