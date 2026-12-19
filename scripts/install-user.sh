@@ -53,6 +53,14 @@ chmod 0755 "$BIN_DIR/vox-notch"
 cat >"$BIN_DIR/vox-notch-stop" <<'EOF'
 #!/bin/sh
 if pkill -x vox-notch 2>/dev/null; then
+    i=0
+    while pgrep -x vox-notch >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if pgrep -x vox-notch >/dev/null 2>&1; then
+        pkill -KILL -x vox-notch 2>/dev/null || true
+    fi
     msg="Stopped."
 else
     msg="Not running."
@@ -67,7 +75,16 @@ if [ ! -e "$CONF_DIR/env" ]; then
     cat >"$CONF_DIR/env" <<'EOF'
 # Optional settings for VoxNotch. Restart it after editing.
 # KILO_API_KEY=your_key_here
+# Gateway model:
 # KILO_MODEL=nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+# Local llama.cpp backend (starts and stops with VoxNotch):
+# KILO_BASE_URL=http://127.0.0.1:8080/v1
+# KILO_MODEL=lfm3-omni-2b
+# VOX_LLAMA_SERVER="$HOME/llama.cpp/build/bin/llama-server"
+# VOX_LLAMA_MODEL="$HOME/models/lfm3-omni-2b/LFM3-Omni-2B-Q4_K_M.gguf"
+# VOX_LLAMA_MMPROJ="$HOME/models/lfm3-omni-2b/mmproj-LFM3-Omni-2B-Q8_0.gguf"
+# VOX_LLAMA_DEVICE=Vulkan0
+# VOX_LLAMA_NGL=99
 EOF
 fi
 

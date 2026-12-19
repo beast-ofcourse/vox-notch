@@ -195,6 +195,29 @@ typing, combinations and Escape on X11 and Qt/KDE apps.
 | `KILO_MAX_STEPS` | `6` | Agent loop limit |
 | `KILO_TIMEOUT_S` | unset | Optional request timeout in seconds; unset waits indefinitely (good for slow links and local inference) |
 | `PULSE_SOURCE` | system default | Set to `kilo_test.monitor` for E2E replay through a null sink |
+| `VOX_LLAMA_SERVER` | unset | Path to `llama-server`; enables the managed local backend |
+| `VOX_LLAMA_MODEL` | unset | Local GGUF model path (required when `VOX_LLAMA_SERVER` is set) |
+| `VOX_LLAMA_MMPROJ` | unset | Local multimodal projector GGUF |
+| `VOX_LLAMA_DEVICE` | `Vulkan0` | Local compute device (`none` uses CPU with `-ngl 0`) |
+| `VOX_LLAMA_NGL` | `99` | Layers offloaded to the local device |
+| `VOX_LLAMA_PORT` | `8080` | Local server port and health-check port |
+| `VOX_LLAMA_LOG` | `$XDG_STATE_HOME/vox-notch/llama-server.log` | Local server log |
+
+### Managed local llama.cpp server
+
+When `VOX_LLAMA_SERVER` is set, the app forks `llama-server` from the main
+thread during startup, before overlay initialization, so it loads while the
+UI comes up. The server runs with `-c 4096 --jinja --temp 0 --reasoning off
+-t 4 -tb 4 -dev Vulkan0 -ngl 99` plus the configured model/mmproj (see §13).
+The notch shows `LOADING MODEL…` until `GET /health` returns `ok`, then
+switches to `LISTENING`. An already healthy listener on the configured port
+is reused instead of spawning a second server.
+
+The child sets `PR_SET_PDEATHSIG(SIGKILL)` for its parent thread; because it is
+forked from the main thread, it is killed by the kernel if VoxNotch exits
+abnormally (SIGTERM, SIGKILL or crash). Normal shutdown calls `stop()`:
+SIGTERM, up to 1.5 s for graceful exit, then SIGKILL. `vox-notch-stop` waits
+for the app to exit before notifying, so the local server is gone as well.
 
 ### CLI modes
 
@@ -238,6 +261,8 @@ without root:
 | `click_text` text absent | Returns OCR lines (up to ~900 chars) as the tool result so the model can retry with another label; nothing is clicked. |
 | OCR/capture failure | `look` returns empty/error text; the session continues. |
 | Microphone capture ends | Live loop restarts `parecord` after 200 ms. |
+| Local `llama-server` fails to launch or exits | Startup error is logged; overlay shows "Local model failed to start. See llama-server.log."; one-shot modes exit after linger. |
+| VoxNotch stops or crashes | PID child is killed via `PR_SET_PDEATHSIG(SIGKILL)`; normal exit tries SIGTERM then SIGKILL after 1.5 s. |
 | Second live launch | Single-instance `flock` makes it log `ALREADY running` and exit 0 without touching the running listener. |
 | Unknown tool or bad arguments | Error string returned to the model; the loop continues. |
 
@@ -293,8 +318,11 @@ llama-server -m LFM3-Omni-2B-Q4_K_M.gguf -mm mmproj-LFM3-Omni-2B-Q8_0.gguf \
 KILO_BASE_URL=http://127.0.0.1:8080/v1 KILO_MODEL=lfm3 ./build/vox-notch ...
 ```
 
-CPU mode uses `-dev none -ngl 0`. The app needs no code changes to talk to
-it; `KILO_TIMEOUT_S` stays unset so slow requests are not cut off.
+CPU mode uses `-dev none -ngl 0`. The app can launch this server itself and
+show `LOADING MODEL…` while it loads when `VOX_LLAMA_SERVER`,
+`VOX_LLAMA_MODEL` and optionally `VOX_LLAMA_MMPROJ` are set in the env file
+(see §9); it always kills the server when the app stops. `KILO_TIMEOUT_S`
+stays unset so slow requests are not cut off.
 
 | Measurement | CPU (`-ngl 0`) | Vulkan0 (`-ngl 99`) |
 | --- | --- | --- |
@@ -384,9 +412,11 @@ Not yet verified/known limits:
    restores listening state/UI could be added.
 8. **Placeholder protocol coverage.** Scrolling and non-ASCII paste paths need
    dedicated E2E fixtures.
-9. **No viable offline model yet.** LFM3-Omni-2B on llama.cpp is too slow
-   cold, weak at ASR and prompt-fragile at tool calling (see §13). Next:
-   evaluate a split `whisper.cpp` + small text planner, or EdgeIn-Omni-2B.
+9. **Offline model quality.** LFM3-Omni-2B on llama.cpp is too slow cold,
+   weak at ASR and prompt-fragile at tool calling (see §13), although the app
+   can now manage its server lifecycle. The gateway remains the faster, more
+   reliable default. Next: evaluate a split `whisper.cpp` + small text
+   planner, or EdgeIn-Omni-2B.
 
 ## 16. Changelog
 
@@ -413,3 +443,9 @@ Not yet verified/known limits:
     optional login autostart off by default, env file, log rotation), a
     single-instance lock for live mode, and a 200 ms capture warmup skip so the
     stream startup transient no longer trips the VAD.
+  - Added `LocalLlm`: VoxNotch launches the configured local `llama-server`
+    with the benchmarked Vulkan flags and kills it on stop/crash
+    (`PR_SET_PDEATHSIG(SIGKILL)` plus graceful-then-force `stop()`), with a
+    `LOADING MODEL…` overlay phase and an install env template for local
+    settings. The `vox-notch-stop` helper now waits for exit; local model
+    replies with literal `done("...")` text are unwrapped.

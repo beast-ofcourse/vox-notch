@@ -29,6 +29,7 @@ window.notchwin { background: transparent; }
          border-top: none; border-radius: 0 0 22px 22px; padding: 8px 26px 12px 26px; }
 .dot { font-size: 11px; }
 .dot.listening { color: #34d399; }
+.dot.loading { color: #38bdf8; }
 .dot.hearing { color: #60a5fa; }
 .dot.thinking { color: #fbbf24; }
 .dot.acting { color: #c084fc; }
@@ -39,6 +40,7 @@ window.notchwin { background: transparent; }
 const char* phase_name(Phase p) {
     switch (p) {
         case Phase::Listening: return "listening";
+        case Phase::Loading: return "loading";
         case Phase::Hearing: return "hearing";
         case Phase::Thinking: return "thinking";
         case Phase::Acting: return "acting";
@@ -49,6 +51,7 @@ const char* phase_name(Phase p) {
 const char* phase_label(Phase p) {
     switch (p) {
         case Phase::Listening: return "LISTENING";
+        case Phase::Loading: return "LOADING MODEL…";
         case Phase::Hearing: return "HEARING…";
         case Phase::Thinking: return "THINKING…";
         case Phase::Acting: return "ACTING";

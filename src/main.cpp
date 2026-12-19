@@ -15,6 +15,7 @@
 #include "config.hpp"
 #include "input.hpp"
 #include "kilo.hpp"
+#include "local_llm.hpp"
 #include "overlay.hpp"
 #include "screen.hpp"
 #include "ui.hpp"
@@ -58,7 +59,8 @@ void print_usage() {
             "  --help               show this help\n"
             "\n"
             "Environment: KILO_BASE_URL, KILO_API_KEY (optional), KILO_MODEL, KILO_STT_MODEL, KILO_MAX_STEPS,\n"
-            "             KILO_TIMEOUT_S (0 or unset = no request timeout)\n");
+            "             KILO_TIMEOUT_S (0 or unset = no request timeout), VOX_LLAMA_SERVER, VOX_LLAMA_MODEL,\n"
+            "             VOX_LLAMA_MMPROJ (optional managed local llama.cpp server)\n");
 }
 
 void feed_silence(Vad& vad, int frames) {
@@ -237,7 +239,21 @@ int main(int argc, char** argv) {
 
     Config cfg = Config::from_env();
     KiloClient kilo(cfg);
-    if (mode == "stt") return run_stt_only(kilo, operand);
+    LocalLlm local_llm(cfg.llm);
+    if (mode == "stt") {
+        std::string llm_err;
+        if (!local_llm.start(llm_err)) {
+            klog("ERROR local model: %s", llm_err.c_str());
+            fprintf(stderr, "stt: %s\n", llm_err.c_str());
+            return 1;
+        }
+        return run_stt_only(kilo, operand);
+    }
+
+    // Fork from the main thread so the server's parent-death signal tracks the
+    // process lifetime, and let it load while the UI initializes.
+    std::string llm_launch_err;
+    bool llm_launched = local_llm.launch(llm_launch_err);
 
     UiModel ui;
     Screen screen;
@@ -261,6 +277,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!cfg.llm.server.empty()) {
+        if (!llm_launched) {
+            klog("ERROR local model: %s", llm_launch_err.c_str());
+            ui.set_reply("Local model failed to start. See llama-server.log.");
+            ui.set_phase(Phase::Listening, "");
+        } else {
+            ui.set_phase(Phase::Loading, "starting local model…");
+        }
+    }
+
     klog("START mode=%s model=%s screen=%dx%d", mode.c_str(), cfg.model.c_str(), screen.width(), screen.height());
     Agent agent(cfg, kilo, input, screen, ui);
 
@@ -269,9 +295,21 @@ int main(int argc, char** argv) {
         ui.request_quit();
     };
 
+    auto wait_local_model = [&]() -> bool {
+        if (cfg.llm.server.empty()) return true;
+        if (!llm_launched) return false;
+        std::string llm_err;
+        if (local_llm.wait_ready(llm_err)) return true;
+        klog("ERROR local model: %s", llm_err.c_str());
+        ui.set_reply("Local model failed to start. See llama-server.log.");
+        ui.set_phase(Phase::Listening, "");
+        return false;
+    };
+
     std::thread worker;
     if (mode == "live") {
         worker = std::thread([&] {
+            if (!wait_local_model()) return;
             for (;;) {
                 LiveCapture cap;
                 if (!cap.start(err)) {
@@ -284,8 +322,8 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 10; ++i) {
                     if (!cap.read_frame(warmup)) break;
                 }
-                klog("LISTEN ready");
                 ui.set_phase(Phase::Listening, "");
+                klog("LISTEN ready");
                 Vad vad;
                 int16_t frame[kFrameSamples];
                 bool got_utterance = false;
@@ -314,6 +352,11 @@ int main(int argc, char** argv) {
         });
     } else {
         worker = std::thread([&] {
+            if (!wait_local_model()) {
+                quit_after_linger();
+                return;
+            }
+            ui.set_phase(Phase::Listening, "");
             if (mode == "task") {
                 agent.run_text(operand);
             } else if (mode == "once") {
@@ -343,6 +386,7 @@ int main(int argc, char** argv) {
         if (mode == "live") worker.detach();
         else worker.join();
     }
+    local_llm.stop();
     input.shutdown();
     klog("EXIT");
     return 0;

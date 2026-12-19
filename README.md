@@ -53,6 +53,9 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
   calculator", "What is two plus two?", "Type hello world into the terminal",
   "Click the button that says PRESS ME".
 - Optional settings go in `~/.config/vox-notch/env`; restart after editing.
+- If `VOX_LLAMA_SERVER` is set in that file, launching VoxNotch also starts
+  `llama-server` with the optimized settings and stopping VoxNotch (or a
+  crash) kills the server. See the local-backend variables below.
 - Logs: `~/.local/state/vox-notch/vox-notch.log`.
 - If the notch never reacts, make sure the correct input device is the default
   in KDE System Settings → Sound.
@@ -92,6 +95,20 @@ Only one live listener runs at a time; a second launch exits quietly.
 | `KILO_MAX_STEPS` | `6` | Maximum model round trips per task |
 | `KILO_TIMEOUT_S` | unset | Optional request timeout; unset waits indefinitely |
 | `PULSE_SOURCE` | system default | Capture source override (used in tests) |
+| `VOX_LLAMA_SERVER` | unset | Path to `llama-server`; enables the managed local backend |
+| `VOX_LLAMA_MODEL` | — | Local GGUF model path (required with `VOX_LLAMA_SERVER`) |
+| `VOX_LLAMA_MMPROJ` | unset | Local multimodal projector GGUF |
+| `VOX_LLAMA_DEVICE` | `Vulkan0` | Local compute device (`none` = CPU) |
+| `VOX_LLAMA_NGL` | `99` | GPU layers offloaded to the local device |
+| `VOX_LLAMA_PORT` | `8080` | Local server port |
+| `VOX_LLAMA_LOG` | `~/.local/state/vox-notch/llama-server.log` | Local server log |
+
+When the local backend is enabled, point `KILO_BASE_URL` at
+`http://127.0.0.1:8080/v1` (or `VOX_LLAMA_PORT`) and set `KILO_MODEL` to any
+name such as `lfm3-omni-2b`. VoxNotch starts `llama-server` with
+`-c 4096 --jinja --temp 0 --reasoning off -t 4 -tb 4 -dev Vulkan0 -ngl 99`,
+shows `LOADING MODEL…` in the notch while it loads, and kills it when the
+app stops or crashes.
 
 Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
 
@@ -130,7 +147,9 @@ KILO_E2E=1 ./tests/e2e.sh
   higher limits.
 - Screen grounding relies on OCR; free gateway vision was unavailable during
   development.
-- No viable offline model yet; LFM3-Omni-2B was benchmarked and rejected.
+- Local LFM3-Omni-2B (managed with the `VOX_LLAMA_*` variables) works for
+  basic tasks but cold prompts are slow and tool calling is less reliable than
+  the gateway.
 - While running, VoxNotch controls the mouse and keyboard and listens on the
   microphone; stop it on sensitive sessions.
 

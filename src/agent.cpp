@@ -162,6 +162,17 @@ json tool_defs() {
     });
 }
 
+// LFM3 sometimes answers with a literal done("...") string instead of a tool call.
+std::string local_content_reply(std::string s) {
+    s = trim(std::move(s));
+    if (s.rfind("done(", 0) != 0 || s.back() != ')') return s;
+    std::string arg = trim(s.substr(5, s.size() - 6));
+    if (arg.size() < 2 || arg.front() != '"' || arg.back() != '"') return s;
+    json parsed = json::parse(arg, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_string()) return s;
+    return trim(parsed.get<std::string>());
+}
+
 std::string action_detail(const std::string& name, const json& args) {
     if (!args.is_object() || args.empty()) return name;
     std::string s;
@@ -253,6 +264,7 @@ void Agent::run_loop(const json& user_content, const char* mode) {
         }
         if (r.tool_calls.empty()) {
             std::string c = trim(r.content);
+            if (cfg_.local_model) c = local_content_reply(std::move(c));
             final_reply = c.empty() ? "Done." : c;
             break;
         }

@@ -25,6 +25,7 @@ find_library(GTK4_LAYER_SHELL_LIB
 add_executable(vox-notch
   src/main.cpp
   src/kilo.cpp
+  src/local_llm.cpp
   src/audio.cpp
   src/input.cpp
   src/screen.cpp
