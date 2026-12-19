@@ -186,7 +186,9 @@ Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
 ## How it works
 
 - **Ears:** `parecord` streams 16 kHz mono PCM in 20 ms frames to a dedicated
-  capture thread; an energy VAD with adaptive noise floor segments utterances
+  capture thread; an energy VAD with adaptive noise floor and speech-level
+  endpointing segments utterances (background chatter is trimmed, not
+  allowed to hold the microphone open)
   and pushes them into a small FIFO while a worker thread runs tasks one by
   one. Speech during a task is kept and runs immediately after the current one.
 - **Brain:** each request carries the OCR screen snapshot alongside the task

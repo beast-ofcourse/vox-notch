@@ -125,6 +125,10 @@ void Vad::reset() {
     speech_run_ = 0;
     active_ = false;
     silence_run_ = 0;
+    soft_run_ = 0;
+    speech_level_ = 0.0;
+    last_level_ = 0.0;
+    quiet_run_ = 0;
     voiced_samples_ = 0;
     voiced_frames_ = 0;
     utt_.clear();
@@ -150,6 +154,15 @@ Vad::Kind Vad::feed(const int16_t* frame) {
             noise_ += 0.02 * (rms - noise_);
             noise_ = std::clamp(noise_, 15.0, 500.0);
             speech_run_ = 0;
+            if (++quiet_run_ >= 100) last_level_ = 0.0;
+            push_preroll(frame);
+            return Kind::None;
+        }
+        quiet_run_ = 0;
+        // After the user speaks, ignore quieter background voices until the
+        // room has been quiet for a while or the user speaks up again.
+        if (last_level_ > 0.0 && rms < last_level_ * kSpeechLevelRatio) {
+            speech_run_ = 0;
             push_preroll(frame);
             return Kind::None;
         }
@@ -158,6 +171,8 @@ Vad::Kind Vad::feed(const int16_t* frame) {
         if (speech_run_ < kOnsetFrames) return Kind::None;
         active_ = true;
         silence_run_ = 0;
+        soft_run_ = 0;
+        speech_level_ = rms;
         utt_.clear();
         utt_.reserve(kSampleRate * 3);
         int n = std::min(pr_count_, kPrerollFrames);
@@ -171,20 +186,30 @@ Vad::Kind Vad::feed(const int16_t* frame) {
     }
 
     utt_.insert(utt_.end(), frame, frame + kFrameSamples);
-    if (rms > th) {
+    // A background voice can stay above the absolute noise threshold even
+    // after the user stops. Only energy comparable to the user's own speech
+    // keeps the utterance open; quieter speech-like frames run a second,
+    // longer hangover that is trimmed off the final utterance.
+    double speech_floor = std::max(th, speech_level_ * kSpeechLevelRatio);
+    if (rms > speech_floor) {
         silence_run_ = 0;
+        soft_run_ = std::max(0, soft_run_ - 4);
         voiced_samples_ = utt_.size();
         ++voiced_frames_;
+        speech_level_ = speech_level_ * 0.9 + rms * 0.1;
+    } else if (rms > th) {
+        ++soft_run_;
     } else {
         ++silence_run_;
     }
-    if (silence_run_ >= kSilenceFrames ||
+    if (silence_run_ >= kSilenceFrames || soft_run_ >= kSoftFrames ||
         utt_.size() >= static_cast<size_t>(kMaxSamples)) {
         size_t keep = std::min(utt_.size(), voiced_samples_ + static_cast<size_t>(kTailFrames) * kFrameSamples);
         utt_.resize(keep);
         active_ = false;
         speech_run_ = 0;
         silence_run_ = 0;
+        soft_run_ = 0;
         pr_count_ = 0;
         pr_pos_ = 0;
         if (voiced_frames_ < kMinVoicedFrames) {
@@ -192,6 +217,7 @@ Vad::Kind Vad::feed(const int16_t* frame) {
             voiced_frames_ = 0;
             return Kind::None;
         }
+        last_level_ = speech_level_;
         return Kind::Ended;
     }
     return Kind::None;

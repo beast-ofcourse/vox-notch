@@ -114,7 +114,41 @@ int main() {
         }
     }
 
-    // 4. Very short blips are discarded.
+    // 4. Background chatter after the user stops is trimmed and ends quickly.
+    {
+        std::vector<int16_t> pcm;
+        append_silence(pcm, 0.30);
+        append_tone(pcm, 0.60, 6000);
+        append_tone(pcm, 3.0, 500);
+        append_silence(pcm, 0.60);
+        std::vector<size_t> durs;
+        int n = run_vad(pcm, durs);
+        CHECK(n == 1);
+        if (n == 1) {
+            double d = durs[0] * 1000.0 / kSampleRate;
+            printf("     utterance with background chatter: %.0f ms\n", d);
+            CHECK(d > 550 && d < 1300);
+        }
+    }
+
+    // 5. A quieter continuation of the same speaker is not cut off.
+    {
+        std::vector<int16_t> pcm;
+        append_silence(pcm, 0.20);
+        append_tone(pcm, 0.40, 6000);
+        append_tone(pcm, 0.80, 3000);
+        append_silence(pcm, 0.50);
+        std::vector<size_t> durs;
+        int n = run_vad(pcm, durs);
+        CHECK(n == 1);
+        if (n == 1) {
+            double d = durs[0] * 1000.0 / kSampleRate;
+            printf("     quieter continuation duration: %.0f ms\n", d);
+            CHECK(d > 1050 && d < 1500);
+        }
+    }
+
+    // 6. Very short blips are discarded.
     {
         std::vector<int16_t> pcm;
         append_silence(pcm, 0.2);
@@ -124,7 +158,7 @@ int main() {
         CHECK(run_vad(pcm, durs) == 0);
     }
 
-    // 5. OCR text matching on a synthetic index.
+    // 7. OCR text matching on a synthetic index.
     {
         ScreenIndex idx;
         OcrLine l;
@@ -146,7 +180,7 @@ int main() {
         CHECK(m6.found && m6.text == "Deploy");
     }
 
-    // 6. Utterance queue preserves order, drops the oldest item when full, and
+    // 8. Utterance queue preserves order, drops the oldest item when full, and
     //    unblocks a waiting consumer when closed.
     {
         UtteranceQueue q(2);

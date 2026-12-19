@@ -83,7 +83,7 @@ center of the screen.
 | `src/http.{hpp,cpp}` | Reusable libcurl easy handle: keep-alive connections and streaming writes |
 | `src/kilo.{hpp,cpp}` | Kilo gateway client, SSE parsing with in-stream tool dispatch, retries, audio STT |
 | `src/utterance_queue.hpp` | Bounded thread-safe FIFO between capture and task worker |
-| `src/audio.{hpp,cpp}` | WAV encoder, WAV decode via `ffmpeg`, `parecord` capture, energy VAD |
+| `src/audio.{hpp,cpp}` | WAV encoder, WAV decode via `ffmpeg`, `parecord` capture, energy VAD with relative endpointing |
 | `src/input.{hpp,cpp}` | `/dev/uinput` virtual pointer + keyboard, cursor animation, keymap |
 | `src/screen.{hpp,cpp}` | KWin ScreenShot2 over GDBus, PNG for OCR, tesseract TSV parser, text matcher |
 | `src/agent.{hpp,cpp}` | System prompt, tool schema, tool execution, agent loop |
@@ -111,10 +111,13 @@ center of the screen.
    cannot outlive VoxNotch.
 2. VAD keeps an 8-frame (160 ms) pre-roll, requires 2 consecutive frames (40 ms)
    above an adaptive threshold (`max(3.2 × noise_floor, 120)`), ends after
-   360 ms of silence or 15 s, trims to the last voiced frame + 80 ms, and
-   discards utterances with fewer than 6 voiced frames (120 ms). Each finished
-   utterance is pushed into `UtteranceQueue` (capacity 8; drops the oldest
-   with a `WARN` if full).
+   280 ms of silence, 700 ms of speech-like audio that is quieter than 25% of
+   the user's own recent speech level, or 15 s. It trims to the last
+   speech-level frame + 80 ms and discards utterances with fewer than 6 such
+   frames (120 ms). After an utterance, quieter background voices are ignored
+   for onset until the room is quiet for 2 s or the user speaks up again.
+   Each finished utterance is pushed into `UtteranceQueue` (capacity 8; drops
+   the oldest with a `WARN` if full).
 3. A single task worker pops utterances FIFO and runs the agent one at a time.
    Speech captured while a task is still running is queued and starts right
    after that task finishes; the notch switches to `HEARING…` while the next
@@ -639,6 +642,15 @@ work.
 
 ## 17. Changelog
 
+- **2026-12-19 — VAD endpointing for background voices and noise**
+  - The energy VAD now tracks the user's recent speech level. Audio that is
+    speech-like but below 25% of that level no longer holds the utterance
+    open; 700 ms of it ends the utterance, and the background tail is trimmed.
+  - After an utterance, onset ignores quieter background voices until the room
+    has been quiet for 2 s or the user speaks up again.
+  - Selftest covers background chatter after speech (800 ms utterance instead
+    of the 15 s cap), a quieter continuation of the same speaker (not cut),
+    steady noise, and short blips.
 - **2026-12-19 — optional Needle backend (#3)**
   - Added a fully local Cactus-based backend: Whistle STT, transcript
     normalization, Needle 3 five-tool planning with triggers/confidence
