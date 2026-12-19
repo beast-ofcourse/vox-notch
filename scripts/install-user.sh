@@ -30,12 +30,63 @@ install -m 0644 assets/vox-notch.svg "$ICON_DIR/vox-notch.svg"
 
 cat >"$BIN_DIR/vox-notch" <<'EOF'
 #!/bin/sh
-CONF="${XDG_CONFIG_HOME:-$HOME/.config}/vox-notch/env"
-if [ -r "$CONF" ]; then
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/vox-notch"
+if [ -r "$CONF_DIR/env" ]; then
     set -a
-    . "$CONF"
+    . "$CONF_DIR/env"
     set +a
 fi
+
+backend="${VOX_BACKEND:-}"
+if [ -z "$backend" ] && [ "$#" -eq 0 ]; then
+    if ! command -v kdialog >/dev/null 2>&1; then
+        echo "vox-notch: kdialog is required to choose a backend; set VOX_BACKEND=kilo or local" >&2
+        exit 1
+    fi
+    backend=$(kdialog --title "VoxNotch" --menu "Choose the AI backend:" \
+        kilo "1. Kilo (cloud, fast)" \
+        local "2. Local (on-device)") || exit 0
+fi
+
+case "$backend" in
+    kilo)
+        unset VOX_LLAMA_SERVER VOX_LLAMA_MODEL VOX_LLAMA_MMPROJ VOX_LLAMA_DEVICE VOX_LLAMA_NGL VOX_LLAMA_PORT VOX_LLAMA_LOG
+        export KILO_BASE_URL="https://ai-gateway.kilo.ai/api/v1"
+        export KILO_MODEL="nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        unset KILO_STT_MODEL
+        if [ -r "$CONF_DIR/kilo.env" ]; then
+            set -a
+            . "$CONF_DIR/kilo.env"
+            set +a
+        fi
+        ;;
+    local)
+        export KILO_BASE_URL="http://127.0.0.1:${VOX_LLAMA_PORT:-8080}/v1"
+        export KILO_MODEL="lfm3-omni-2b"
+        export KILO_STT_MODEL="$KILO_MODEL"
+        if [ -r "$CONF_DIR/local.env" ]; then
+            set -a
+            . "$CONF_DIR/local.env"
+            set +a
+        fi
+        if [ -z "${VOX_LLAMA_SERVER:-}" ] || [ -z "${VOX_LLAMA_MODEL:-}" ]; then
+            msg="Local backend is not configured. Edit $CONF_DIR/local.env"
+            if command -v kdialog >/dev/null 2>&1; then
+                kdialog --title "VoxNotch" --error "$msg" || true
+            else
+                echo "vox-notch: $msg" >&2
+            fi
+            exit 1
+        fi
+        ;;
+    "")
+        ;;
+    *)
+        echo "vox-notch: unknown VOX_BACKEND: $backend" >&2
+        exit 2
+        ;;
+esac
+
 APP="$HOME/.local/lib/vox-notch/vox-notch"
 if [ "$#" -gt 0 ]; then
     exec "$APP" "$@"
@@ -73,18 +124,29 @@ chmod 0755 "$BIN_DIR/vox-notch-stop"
 
 if [ ! -e "$CONF_DIR/env" ]; then
     cat >"$CONF_DIR/env" <<'EOF'
-# Optional settings for VoxNotch. Restart it after editing.
+# Shared settings for VoxNotch. Restart it after editing.
+# Backend settings live in kilo.env and local.env.
 # KILO_API_KEY=your_key_here
-# Gateway model:
-# KILO_MODEL=nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
-# Local llama.cpp backend (starts and stops with VoxNotch):
-# KILO_BASE_URL=http://127.0.0.1:8080/v1
-# KILO_MODEL=lfm3-omni-2b
-# VOX_LLAMA_SERVER="$HOME/llama.cpp/build/bin/llama-server"
-# VOX_LLAMA_MODEL="$HOME/models/lfm3-omni-2b/LFM3-Omni-2B-Q4_K_M.gguf"
-# VOX_LLAMA_MMPROJ="$HOME/models/lfm3-omni-2b/mmproj-LFM3-Omni-2B-Q8_0.gguf"
-# VOX_LLAMA_DEVICE=Vulkan0
-# VOX_LLAMA_NGL=99
+# KILO_MAX_STEPS=6
+# KILO_TIMEOUT_S=
+EOF
+fi
+if [ ! -e "$CONF_DIR/kilo.env" ]; then
+    cat >"$CONF_DIR/kilo.env" <<'EOF'
+KILO_BASE_URL=https://ai-gateway.kilo.ai/api/v1
+KILO_MODEL=nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+EOF
+fi
+if [ ! -e "$CONF_DIR/local.env" ]; then
+    cat >"$CONF_DIR/local.env" <<'EOF'
+KILO_BASE_URL=http://127.0.0.1:8080/v1
+KILO_MODEL=lfm3-omni-2b
+KILO_STT_MODEL=lfm3-omni-2b
+VOX_LLAMA_SERVER="$HOME/llama.cpp/build/bin/llama-server"
+VOX_LLAMA_MODEL="$HOME/models/lfm3-omni-2b/LFM3-Omni-2B-Q4_K_M.gguf"
+VOX_LLAMA_MMPROJ="$HOME/models/lfm3-omni-2b/mmproj-LFM3-Omni-2B-Q8_0.gguf"
+VOX_LLAMA_DEVICE=Vulkan0
+VOX_LLAMA_NGL=99
 EOF
 fi
 
@@ -118,7 +180,7 @@ if [ "$AUTOSTART" = 1 ]; then
 Type=Application
 Name=VoxNotch
 Comment=Start listening for voice tasks at login
-Exec="$BIN_DIR/vox-notch"
+Exec=env VOX_BACKEND=kilo "$BIN_DIR/vox-notch"
 Icon=vox-notch
 Terminal=false
 Hidden=false

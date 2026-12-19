@@ -24,7 +24,7 @@ reply in a top-center notch overlay.
 - `gtk4` development files and the `gtk4-layer-shell` runtime library
 - `gio-2.0` development files
 - `curl`, `ffmpeg`, `tesseract`, `parecord`, `paplay`, `gtk-launch`,
-  `xdg-open`, `wl-copy`
+  `xdg-open`, `wl-copy`, `kdialog`
 - `/dev/uinput` writable by the user (granted by `systemd-logind` on an active
   local seat)
 
@@ -47,15 +47,22 @@ Installs for the current user without root and adds **VoxNotch** and **Stop
 VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
 (enable with `--autostart`; rerun without it to disable).
 
-- Launch from the app launcher or run `vox-notch`; stop with the **Stop
-  VoxNotch** launcher entry or `vox-notch-stop`.
+- Launch from the app launcher or run `vox-notch`; pick **1. Kilo (cloud,
+  fast)** or **2. Local (on-device)** in the dialog (Cancel starts nothing).
+  Stop with the **Stop VoxNotch** launcher entry or `vox-notch-stop`.
 - The notch shows `● LISTENING` when ready. Example requests: "Open
   calculator", "What is two plus two?", "Type hello world into the terminal",
   "Click the button that says PRESS ME".
-- Optional settings go in `~/.config/vox-notch/env`; restart after editing.
-- If `VOX_LLAMA_SERVER` is set in that file, launching VoxNotch also starts
+- Settings:
+  - `~/.config/vox-notch/env` — shared options (`KILO_API_KEY`,
+    `KILO_MAX_STEPS`, `KILO_TIMEOUT_S`).
+  - `~/.config/vox-notch/kilo.env` — gateway URL and model.
+  - `~/.config/vox-notch/local.env` — local `llama-server` and model paths.
+
+  Restart VoxNotch after editing.
+- If `VOX_LLAMA_SERVER` is set in `local.env`, choosing Local starts
   `llama-server` with the optimized settings and stopping VoxNotch (or a
-  crash) kills the server. See the local-backend variables below.
+  crash) kills the server. Login autostart uses Kilo without a dialog.
 - Logs: `~/.local/state/vox-notch/vox-notch.log`.
 - If the notch never reacts, make sure the correct input device is the default
   in KDE System Settings → Sound.
@@ -82,7 +89,15 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
 | `--ocr` | Print OCR text lines and coordinates |
 | `--linger <ms>` | Keep the overlay visible after a reply (default 600) |
 
-Only one live listener runs at a time; a second launch exits quietly.
+Only one live listener runs at a time; a second launch exits without starting
+another backend.
+
+To skip the dialog, for example when scripting, set `VOX_BACKEND=kilo` or
+`VOX_BACKEND=local`:
+
+```bash
+VOX_BACKEND=local vox-notch --task "What is 2 + 2?"
+```
 
 ## Configuration
 
@@ -102,10 +117,13 @@ Only one live listener runs at a time; a second launch exits quietly.
 | `VOX_LLAMA_NGL` | `99` | GPU layers offloaded to the local device |
 | `VOX_LLAMA_PORT` | `8080` | Local server port |
 | `VOX_LLAMA_LOG` | `~/.local/state/vox-notch/llama-server.log` | Local server log |
+| `VOX_BACKEND` | ask in dialog | Install launcher only: `kilo` or `local` skips the dialog (autostart uses `kilo`) |
 
-When the local backend is enabled, point `KILO_BASE_URL` at
-`http://127.0.0.1:8080/v1` (or `VOX_LLAMA_PORT`) and set `KILO_MODEL` to any
-name such as `lfm3-omni-2b`. VoxNotch starts `llama-server` with
+The installed launcher loads shared `env`, then `kilo.env` or `local.env`;
+profile values override shared ones. `VOX_BACKEND=kilo` or
+`VOX_BACKEND=local` skips the launch dialog; CLI options such as `--task` skip
+it too and use only shared `env` unless `VOX_BACKEND` is set. With Local
+selected, `KILO_BASE_URL` points to the local server and VoxNotch starts `llama-server` with
 `-c 4096 --jinja --temp 0 --reasoning off -t 4 -tb 4 -dev Vulkan0 -ngl 99`,
 shows `LOADING MODEL…` in the notch while it loads, and kills it when the
 app stops or crashes.

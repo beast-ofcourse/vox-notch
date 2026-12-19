@@ -19,9 +19,11 @@ center of the screen.
 - **Minimal footprint.** One C++ binary, vendored JSON header, no runtime
   dependencies beyond what a KDE desktop already ships (GTK4 for the overlay,
   `parecord`, `ffmpeg`, `tesseract`, `curl`, `gtk-launch`/`xdg-open`).
-- **AI from the Kilo gateway.** OpenAI-compatible Chat Completions at
-  `https://ai-gateway.kilo.ai/api/v1`, free models without an API key,
-  optional `KILO_API_KEY` for higher limits.
+- **Two backends.** Choose **Kilo** (cloud, fast) or **Local** (on-device
+  `llama-server`) in the launch dialog. Kilo uses the OpenAI-compatible
+  gateway at `https://ai-gateway.kilo.ai/api/v1`, free models without an API
+  key, optional `KILO_API_KEY` for higher limits. Local launches and stops
+  the configured `llama-server` with the app.
 - **Reply in the notch.** A top-center, rounded-bottom dark pill rendered as a
   Wayland overlay layer, never stealing keyboard focus.
 
@@ -186,6 +188,16 @@ typing, combinations and Escape on X11 and Qt/KDE apps.
 
 ## 9. Configuration
 
+The installed launcher asks for the backend when started without arguments:
+`1. Kilo (cloud, fast)` or `2. Local (on-device)` (`kdialog --menu`). It
+sources shared `env`, then the selected profile: `kilo.env` (gateway URL and
+model; local `VOX_LLAMA_*` variables are unset so no server starts) or
+`local.env` (local server/model paths plus the local endpoint/model). Cancel
+exits 0 without starting VoxNotch. `VOX_BACKEND=kilo|local` skips the dialog;
+passing CLI options also skips it and uses only shared `env` unless
+`VOX_BACKEND` is set. Login autostart launches with `VOX_BACKEND=kilo`, so it
+never prompts.
+
 | Env var | Default | Meaning |
 | --- | --- | --- |
 | `KILO_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Gateway base URL |
@@ -202,6 +214,7 @@ typing, combinations and Escape on X11 and Qt/KDE apps.
 | `VOX_LLAMA_NGL` | `99` | Layers offloaded to the local device |
 | `VOX_LLAMA_PORT` | `8080` | Local server port and health-check port |
 | `VOX_LLAMA_LOG` | `$XDG_STATE_HOME/vox-notch/llama-server.log` | Local server log |
+| `VOX_BACKEND` | unset (launcher asks) | Installed launcher: `kilo` or `local` skips the dialog (autostart uses `kilo`) |
 
 ### Managed local llama.cpp server
 
@@ -223,7 +236,7 @@ for the app to exit before notifying, so the local server is gone as well.
 
 | Command | Purpose |
 | --- | --- |
-| `vox-notch` | Continuous listening, voice tasks forever |
+| `vox-notch` (installed launcher) | Asks Kilo or Local, then continuous listening; `VOX_BACKEND=kilo\|local` skips the dialog |
 | `vox-notch --task "text"` | Text task, one-shot |
 | `vox-notch --once file.wav` | One utterance WAV → VAD → agent |
 | `vox-notch --wavs a.wav,b.wav` | Several WAV utterances back-to-back |
@@ -238,14 +251,19 @@ for the app to exit before notifying, so the local server is gone as well.
 without root:
 
 - binary: `~/.local/lib/vox-notch/vox-notch`; launchers:
-  `~/.local/bin/vox-notch` (loads optional `~/.config/vox-notch/env`, logs a
-  live session to `~/.local/state/vox-notch/vox-notch.log`, rotating at
-  1 MiB) and `~/.local/bin/vox-notch-stop` (`pkill -x vox-notch` + desktop
-  notification).
+  `~/.local/bin/vox-notch` (when called without arguments shows the backend
+  dialog; loads shared `~/.config/vox-notch/env` plus `kilo.env` or
+  `local.env`, logs a live session to `~/.local/state/vox-notch/vox-notch.log`,
+  rotating at 1 MiB) and `~/.local/bin/vox-notch-stop` (`pkill -x vox-notch` +
+  desktop notification).
+- config profiles: `env` (shared options), `kilo.env` (gateway URL/model),
+  `local.env` (local server/model paths); created on install if missing and
+  never overwritten by reinstall.
 - app launcher entries `vox-notch.desktop` (VoxNotch) and
   `vox-notch-stop.desktop` (Stop VoxNotch), icon
   `vox-notch.svg`. Login autostart (`~/.config/autostart/vox-notch.desktop`)
-  is off by default, enabled only with `--autostart`, and removed otherwise.
+  is off by default, enabled only with `--autostart`, runs with
+  `VOX_BACKEND=kilo` (no dialog), and is removed otherwise.
 - one live listener per user via a non-blocking `flock` on
   `$XDG_RUNTIME_DIR/vox-notch-<uid>.lock`; a second live launch logs
   `ALREADY running` and exits 0. One-shot CLI modes do not take the lock.
@@ -263,7 +281,9 @@ without root:
 | Microphone capture ends | Live loop restarts `parecord` after 200 ms. |
 | Local `llama-server` fails to launch or exits | Startup error is logged; overlay shows "Local model failed to start. See llama-server.log."; one-shot modes exit after linger. |
 | VoxNotch stops or crashes | PID child is killed via `PR_SET_PDEATHSIG(SIGKILL)`; normal exit tries SIGTERM then SIGKILL after 1.5 s. |
-| Second live launch | Single-instance `flock` makes it log `ALREADY running` and exit 0 without touching the running listener. |
+| Second live launch | Single-instance `flock` makes it log `ALREADY running` and exit 0 without touching the running listener or backend. |
+| Backend dialog cancelled | Installed launcher exits 0; nothing starts. |
+| Local backend unconfigured | Launcher shows an error dialog pointing at `local.env` and exits 1. |
 | Unknown tool or bad arguments | Error string returned to the model; the loop continues. |
 
 ## 11. Security and privacy
@@ -449,3 +469,8 @@ Not yet verified/known limits:
     `LOADING MODEL…` overlay phase and an install env template for local
     settings. The `vox-notch-stop` helper now waits for exit; local model
     replies with literal `done("...")` text are unwrapped.
+  - Added a launch dialog to the installed `vox-notch` launcher with
+    `1. Kilo (cloud, fast)` and `2. Local (on-device)`, backed by shared
+    `env` plus `kilo.env`/`local.env` profiles. Cancel exits without starting;
+    `VOX_BACKEND=kilo|local` skips the dialog; autostart uses Kilo without a
+    prompt.
