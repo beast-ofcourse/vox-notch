@@ -23,11 +23,13 @@ center of the screen.
 - **Minimal footprint.** One C++ binary, vendored JSON header, no runtime
   dependencies beyond what a KDE desktop already ships (GTK4 for the overlay,
   `parecord`, `ffmpeg`, `tesseract`, `libcurl`, `gtk-launch`/`xdg-open`).
-- **Two backends.** Choose **Kilo** (cloud, fast) or **Local** (on-device
-  `llama-server`) in the launch dialog. Kilo uses the OpenAI-compatible
-  gateway at `https://ai-gateway.kilo.ai/api/v1`, free models without an API
-  key, optional `KILO_API_KEY` for higher limits. Local launches and stops
-  the configured `llama-server` with the app.
+- **Three backends.** Choose **Kilo** (cloud, fast), **Local** (on-device
+  `llama-server`), or optional **Needle** (fully local Cactus engine: Whistle
+  STT + Needle 3 tool calling) in the launch dialog. Kilo uses the
+  OpenAI-compatible gateway at `https://ai-gateway.kilo.ai/api/v1`, free
+  models without an API key, optional `KILO_API_KEY` for higher limits. Local
+  launches and stops the configured `llama-server` with the app. Needle is
+  specified separately in `docs/SPEC-NEEDLE.md`.
 - **Reply in the notch.** A top-center, rounded-bottom dark pill rendered as a
   Wayland overlay layer, never stealing keyboard focus.
 
@@ -84,12 +86,19 @@ center of the screen.
 | `src/audio.{hpp,cpp}` | WAV encoder, WAV decode via `ffmpeg`, `parecord` capture, energy VAD |
 | `src/input.{hpp,cpp}` | `/dev/uinput` virtual pointer + keyboard, cursor animation, keymap |
 | `src/screen.{hpp,cpp}` | KWin ScreenShot2 over GDBus, PNG for OCR, tesseract TSV parser, text matcher |
-| `src/agent.{hpp,cpp}` | System prompt, tool schema, tool execution, agent loop, launch helpers |
+| `src/agent.{hpp,cpp}` | System prompt, tool schema, tool execution, agent loop |
+| `src/launcher.{hpp,cpp}` | Shared app/URL launch helper used by Kilo/Local and Needle |
 | `src/overlay.{hpp,cpp}` | GTK4 + layer-shell notch window, CSS, UI update tick |
 | `src/ui.hpp` | Thread-safe UI model shared between worker and GTK main loop |
+| `src/needle_plan.{hpp,cpp}` | Needle 5-tool schema, triggers, transcript normalization, decision policy |
+| `src/needle.{hpp,cpp}` | Cactus engine wrapper, NeedleAgent, STT/plan/bench/plan CLI modes |
 | `tests/eval_window.cpp` | Fullscreen GTK fixture that records clicks, typed text, Return and Ctrl+S markers |
 | `tests/eval-local.sh` | Local-model benchmark runner: suites, repeated runs, strict checks, JSON output |
+| `tests/eval-needle.sh` | Same strict fixture eval for the Needle backend (no `llama-server`) |
+| `tests/needle_plan.cpp` | Pure Needle logic/unit tests |
+| `tests/needle_matrix.cpp` | Real-engine 30-case planner matrix gate |
 | `tests/eval_report.py` | Accuracy, latency and stability summary for eval runs |
+| `docs/SPEC-NEEDLE.md` | Needle backend specification and measurements |
 
 ## 4. Fast path
 
@@ -630,6 +639,14 @@ work.
 
 ## 17. Changelog
 
+- **2026-12-19 — optional Needle backend (#3)**
+  - Added a fully local Cactus-based backend: Whistle STT, transcript
+    normalization, Needle 3 five-tool planning with triggers/confidence
+    gating, resolve-before-execute, and on-screen annotations.
+  - Added pinned fetch script (engine + user-local libc++ runtime + weights),
+    clang++/libc++ CMake integration, launcher option 3, `needle.env`, tests,
+    and the strict fixture eval. Kilo/Local behavior is unchanged. Full detail:
+    `docs/SPEC-NEEDLE.md` and `docs/NEEDLE-BENCH.md`.
 - **2026-12-19 — stable voice path and no example copycat**
   - Voice utterances are transcribed and then run through the eval-verified
     text agent instead of being sent to the omni model directly; direct audio

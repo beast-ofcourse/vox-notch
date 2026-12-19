@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <string>
 #include <sys/file.h>
 #include <thread>
@@ -21,6 +22,9 @@
 #include "ui.hpp"
 #include "utterance_queue.hpp"
 #include "util.hpp"
+#ifdef VOX_HAVE_NEEDLE
+#include "needle.hpp"
+#endif
 
 namespace {
 
@@ -55,6 +59,9 @@ void print_usage() {
             "  --wavs <a.wav,b.wav> replay several WAV utterances back-to-back, then exit\n"
             "  --task <text>        run a text task (no audio), show overlay, exit\n"
             "  --stt <wav>          transcribe a WAV through the Kilo gateway and exit\n"
+            "  --plan <text>        print the Needle planner JSON for one transcript and exit\n"
+            "  --needle-stt <wav>   transcribe a WAV with the local Needle engine and exit\n"
+            "  --needle-bench [wav] benchmark Needle load/stt/plan latencies\n"
             "  --vad <wav>          run only the VAD on a WAV and print detected segments\n"
             "  --ocr                print the OCR text lines of the current screen and exit\n"
             "  --linger <ms>        keep the overlay visible after the reply in one-shot modes (default 600)\n"
@@ -62,7 +69,9 @@ void print_usage() {
             "\n"
             "Environment: KILO_BASE_URL, KILO_API_KEY (optional), KILO_MODEL, KILO_STT_MODEL, KILO_MAX_STEPS,\n"
             "             KILO_TIMEOUT_S (0 or unset = no request timeout), VOX_LLAMA_SERVER, VOX_LLAMA_MODEL,\n"
-            "             VOX_LLAMA_MMPROJ (optional managed local llama.cpp server)\n");
+            "             VOX_LLAMA_MMPROJ (optional managed local llama.cpp server), VOX_BACKEND=kilo|local|needle,\n"
+            "             VOX_NEEDLE_DIR, VOX_NEEDLE_CONF, VOX_NEEDLE_THREADS, VOX_NEEDLE_LANG,\n"
+            "             VOX_NEEDLE_MAX_TOKENS, VOX_NEEDLE_DEBUG\n");
 }
 
 void feed_silence(Vad& vad, int frames) {
@@ -71,7 +80,9 @@ void feed_silence(Vad& vad, int frames) {
 }
 
 // Replays a 16 kHz WAV through the VAD, handing every detected utterance to the agent.
-int replay_wav(Agent& agent, UiModel& ui, Vad& vad, const std::string& path, bool realtime) {
+template <class PrefetchFn, class AudioFn>
+int replay_wav(UiModel& ui, Vad& vad, const std::string& path, bool realtime, PrefetchFn&& prefetch,
+               AudioFn&& run_audio) {
     std::vector<int16_t> pcm;
     std::string err;
     if (!decode_wav_16k(path, pcm, err)) {
@@ -89,12 +100,12 @@ int replay_wav(Agent& agent, UiModel& ui, Vad& vad, const std::string& path, boo
         if (ev == Vad::Kind::Started) {
             klog("VAD speech_start");
             ui.set_phase(Phase::Hearing);
-            agent.prefetch_on_speech();
+            prefetch();
         } else if (ev == Vad::Kind::Ended) {
             auto utt = vad.take_utterance();
             klog("VAD speech_end dur_ms=%.0f", utt.size() * 1000.0 / kSampleRate);
             ui.set_phase(Phase::Thinking, "understanding…");
-            agent.run_audio(utt);
+            run_audio(utt);
             ui.set_phase(Phase::Listening, "");
             ++segments;
         }
@@ -107,7 +118,7 @@ int replay_wav(Agent& agent, UiModel& ui, Vad& vad, const std::string& path, boo
             auto utt = vad.take_utterance();
             klog("VAD speech_end dur_ms=%.0f", utt.size() * 1000.0 / kSampleRate);
             ui.set_phase(Phase::Thinking, "understanding…");
-            agent.run_audio(utt);
+            run_audio(utt);
             ui.set_phase(Phase::Listening, "");
             ++segments;
         }
@@ -207,6 +218,15 @@ int main(int argc, char** argv) {
         } else if (a == "--stt") {
             mode = "stt";
             operand = need("--stt");
+        } else if (a == "--plan") {
+            mode = "needle-plan";
+            operand = need("--plan");
+        } else if (a == "--needle-stt") {
+            mode = "needle-stt";
+            operand = need("--needle-stt");
+        } else if (a == "--needle-bench") {
+            mode = "needle-bench";
+            if (i + 1 < argc && argv[i + 1][0] != '-') operand = argv[++i];
         } else if (a == "--vad") {
             mode = "vad";
             operand = need("--vad");
@@ -246,14 +266,34 @@ int main(int argc, char** argv) {
     }
 
     Config cfg = Config::from_env();
+    if (mode == "needle-plan" || mode == "needle-stt" || mode == "needle-bench") {
+#ifdef VOX_HAVE_NEEDLE
+        if (mode == "needle-plan") return run_needle_plan_cli(cfg.needle, operand);
+        if (mode == "needle-stt") return run_needle_stt_cli(cfg.needle, operand);
+        return run_needle_bench_cli(cfg.needle, operand);
+#else
+        fprintf(stderr, "needle: backend is not compiled in; run scripts/fetch-cactus.sh and rebuild\n");
+        return 1;
+#endif
+    }
+    const bool use_needle = cfg.backend == "needle";
+#ifndef VOX_HAVE_NEEDLE
+    if (use_needle) {
+        fprintf(stderr, "needle: backend is not compiled in; run scripts/fetch-cactus.sh and rebuild\n");
+        return 1;
+    }
+#endif
+
     KiloClient kilo(cfg);
     LocalLlm local_llm(cfg.llm);
     if (mode == "stt") {
-        std::string llm_err;
-        if (!local_llm.start(llm_err)) {
-            klog("ERROR local model: %s", llm_err.c_str());
-            fprintf(stderr, "stt: %s\n", llm_err.c_str());
-            return 1;
+        if (!use_needle) {
+            std::string llm_err;
+            if (!local_llm.start(llm_err)) {
+                klog("ERROR local model: %s", llm_err.c_str());
+                fprintf(stderr, "stt: %s\n", llm_err.c_str());
+                return 1;
+            }
         }
         return run_stt_only(kilo, operand);
     }
@@ -261,7 +301,8 @@ int main(int argc, char** argv) {
     // Fork from the main thread so the server's parent-death signal tracks the
     // process lifetime, and let it load while the UI initializes.
     std::string llm_launch_err;
-    bool llm_launched = local_llm.launch(llm_launch_err);
+    bool llm_launched = false;
+    if (!use_needle) llm_launched = local_llm.launch(llm_launch_err);
 
     UiModel ui;
     Screen screen;
@@ -285,7 +326,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!cfg.llm.server.empty()) {
+    if (use_needle) {
+        ui.set_phase(Phase::Loading, "starting Needle…");
+    } else if (!cfg.llm.server.empty()) {
         if (!llm_launched) {
             klog("ERROR local model: %s", llm_launch_err.c_str());
             ui.set_reply("Local model failed to start. See llama-server.log.");
@@ -295,8 +338,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    klog("START mode=%s model=%s screen=%dx%d", mode.c_str(), cfg.model.c_str(), screen.width(), screen.height());
+    klog("START mode=%s backend=%s model=%s screen=%dx%d", mode.c_str(),
+         use_needle ? "needle" : "kilo-local", cfg.model.c_str(), screen.width(), screen.height());
     Agent agent(cfg, kilo, input, screen, ui);
+#ifdef VOX_HAVE_NEEDLE
+    std::unique_ptr<NeedleAgent> needle;
+    if (use_needle) needle = std::make_unique<NeedleAgent>(cfg.needle, input, screen, ui);
+#endif
 
     auto quit_after_linger = [&] {
         if (linger_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(linger_ms));
@@ -314,12 +362,62 @@ int main(int argc, char** argv) {
         return false;
     };
 
+    auto prepare_agent = [&]() -> bool {
+#ifdef VOX_HAVE_NEEDLE
+        if (needle) {
+            std::string nerr;
+            if (!needle->init(nerr)) {
+                klog("ERROR needle: %s", nerr.c_str());
+                ui.set_reply("Needle failed to load. Run scripts/fetch-cactus.sh.");
+                ui.set_phase(Phase::Listening, "");
+                return false;
+            }
+            return true;
+        }
+#endif
+        if (!wait_local_model()) return false;
+        return true;
+    };
+    auto warmup_agent = [&]() {
+#ifdef VOX_HAVE_NEEDLE
+        if (needle) return;
+#endif
+        agent.warmup();
+    };
+    auto prefetch_agent = [&]() {
+#ifdef VOX_HAVE_NEEDLE
+        if (needle) {
+            needle->prefetch_on_speech();
+            return;
+        }
+#endif
+        agent.prefetch_on_speech();
+    };
+    auto run_audio_agent = [&](const std::vector<int16_t>& utt) {
+#ifdef VOX_HAVE_NEEDLE
+        if (needle) {
+            needle->run_audio(utt);
+            return;
+        }
+#endif
+        agent.run_audio(utt);
+    };
+    auto run_text_agent = [&](const std::string& task) {
+#ifdef VOX_HAVE_NEEDLE
+        if (needle) {
+            needle->run_text(task);
+            return;
+        }
+#endif
+        agent.run_text(task);
+    };
+
     UtteranceQueue queue(8);
     std::thread worker;
     if (mode == "live") {
         worker = std::thread([&] {
-            if (!wait_local_model()) return;
-            agent.warmup();
+            if (!prepare_agent()) return;
+            warmup_agent();
             ui.set_phase(Phase::Listening, "");
             klog("LISTEN ready");
             std::thread listener([&] {
@@ -348,7 +446,7 @@ int main(int argc, char** argv) {
                         if (ev == Vad::Kind::Started) {
                             klog("VAD speech_start");
                             ui.set_phase(Phase::Hearing);
-                            agent.prefetch_on_speech();
+                            prefetch_agent();
                         } else if (ev == Vad::Kind::Ended) {
                             auto utt = vad.take_utterance();
                             klog("VAD speech_end dur_ms=%.0f", utt.size() * 1000.0 / kSampleRate);
@@ -363,20 +461,20 @@ int main(int argc, char** argv) {
             });
             listener.detach();
             std::vector<int16_t> utt;
-            while (queue.pop(utt)) agent.run_audio(utt);
+            while (queue.pop(utt)) run_audio_agent(utt);
         });
     } else {
         worker = std::thread([&] {
-            if (!wait_local_model()) {
+            if (!prepare_agent()) {
                 quit_after_linger();
                 return;
             }
             ui.set_phase(Phase::Listening, "");
             if (mode == "task") {
-                agent.run_text(operand);
+                run_text_agent(operand);
             } else if (mode == "once") {
                 Vad vad;
-                int n = replay_wav(agent, ui, vad, operand, realtime);
+                int n = replay_wav(ui, vad, operand, realtime, prefetch_agent, run_audio_agent);
                 klog("REPLAY done segment_count=%d", n);
             } else if (mode == "wavs") {
                 for (size_t i = 0; i < wavs.size(); ++i) {
@@ -386,7 +484,7 @@ int main(int argc, char** argv) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(250));
                     }
                     Vad vad;
-                    int n = replay_wav(agent, ui, vad, wavs[i], false);
+                    int n = replay_wav(ui, vad, wavs[i], false, prefetch_agent, run_audio_agent);
                     klog("REPLAY done file=%s segment_count=%d", wavs[i].c_str(), n);
                 }
             }

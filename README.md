@@ -22,10 +22,16 @@ Anything spoken mid-task is queued and runs right after the current task.
   transcription fails).
 - **Visible:** the cursor animates across the screen before every click; typing
   and shortcuts use real `/dev/uinput` devices.
-- **Local vision:** screen capture and OCR stay on-device; only the utterance
-  audio and OCR text are sent, never screenshots.
+- **Three backends:** Kilo (cloud), Local (on-device `llama-server`), and
+  optional **Needle** — a fully local Cactus engine with Whistle STT and
+  Needle 3 tool calling: ~300–350 ms planner p50, no network, no
+  `llama-server`. Kilo and Local are unchanged.
+- **Local vision:** screen capture and OCR always stay on-device; for
+  Kilo/Local only the utterance audio and OCR text are sent, never
+  screenshots. Needle keeps everything on-device.
 - **Minimal:** one C++20 binary, vendored JSON header, and dependencies that
-  ship with a KDE Plasma desktop.
+  ship with a KDE Plasma desktop (plus `clang++` for the optional Needle
+  build).
 
 ## Requirements
 
@@ -37,6 +43,8 @@ Anything spoken mid-task is queued and runs right after the current task.
   `xdg-open`, `wl-copy`, `kdialog`
 - `/dev/uinput` writable by the user (granted by `systemd-logind` on an active
   local seat)
+- Optional Needle backend: `clang++`, `rpm2cpio`, `cpio`, and ~52 MB for the
+  weights; fetched per-user with `scripts/fetch-cactus.sh` (no root)
 
 ## Build
 
@@ -46,7 +54,21 @@ cmake --build build -j
 ```
 
 Artifacts: `build/vox-notch`, `build/vox-selftest`, `build/vox-test-window`,
-`build/vox-eval-window`.
+`build/vox-eval-window`, `build/vox-needle-test`, and (when Cactus artifacts
+are present) `build/vox-needle-matrix`.
+
+### Optional Needle backend
+
+```bash
+./scripts/fetch-cactus.sh        # engine + user-local libc++ + Needle 3/Whistle weights
+./scripts/install-user.sh        # or cmake -S . -B build && cmake --build build -j
+```
+
+`fetch-cactus.sh` verifies pinned SHA-256 checksums and extracts the pinned
+libc++ headers/runtime from Fedora RPMs under `third_party/cactus/` without
+root. Reconfigure in a clean `build/` directory after fetching so CMake picks
+`clang++` and libc++ for the Needle target. `--engine-only` and
+`--models-only` are supported.
 
 ## Install
 
@@ -59,8 +81,9 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
 (enable with `--autostart`; rerun without it to disable).
 
 - Launch from the app launcher or run `vox-notch`; pick **1. Kilo (cloud,
-  fast)** or **2. Local (on-device)** in the dialog (Cancel starts nothing).
-  Stop with the **Stop VoxNotch** launcher entry or `vox-notch-stop`.
+  fast)**, **2. Local (on-device)**, or **3. Needle (on-device, extreme
+  speed)** in the dialog (Cancel starts nothing). Stop with the **Stop
+  VoxNotch** launcher entry or `vox-notch-stop`.
 - The notch shows `● LISTENING` when ready. Example requests: "Open
   calculator", "What is two plus two?", "Type hello world into the terminal",
   "Click the button that says PRESS ME".
@@ -69,6 +92,8 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
     `KILO_MAX_STEPS`, `KILO_TIMEOUT_S`).
   - `~/.config/vox-notch/kilo.env` — gateway URL and model.
   - `~/.config/vox-notch/local.env` — local `llama-server` and model paths.
+  - `~/.config/vox-notch/needle.env` — optional Needle settings
+    (`VOX_NEEDLE_DIR`, confidence, threads).
 
   Restart VoxNotch after editing.
 - If `VOX_LLAMA_SERVER` is set in `local.env`, choosing Local starts
@@ -86,6 +111,9 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
 ./build/vox-notch --once tests/fixtures/open_calculator.wav
 ./build/vox-notch --wavs a.wav,b.wav
 ./build/vox-notch --stt tests/fixtures/qa_math.wav
+./build/vox-notch --plan "click ALPHA"
+./build/vox-notch --needle-stt tests/fixtures/open_calculator.wav
+./build/vox-notch --needle-bench tests/fixtures/open_calculator.wav
 ./build/vox-notch --vad tests/fixtures/qa_math.wav
 ./build/vox-notch --ocr
 ```
@@ -97,6 +125,9 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
 | `--realtime` | With `--once`: replay the WAV at real time to measure voice latency |
 | `--wavs <a,b>` | Replay several WAV utterances |
 | `--stt <wav>` | Transcribe a WAV via the gateway |
+| `--plan <text>` | Print the Needle planner JSON for one transcript (no actions) |
+| `--needle-stt <wav>` | Transcribe a WAV with the local Needle engine |
+| `--needle-bench [wav]` | Benchmark Needle load / STT / planner latencies |
 | `--vad <wav>` | Print VAD segments |
 | `--ocr` | Print OCR text lines and coordinates |
 | `--linger <ms>` | Keep the overlay visible after a reply (default 600) |
@@ -104,11 +135,12 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
 Only one live listener runs at a time; a second launch exits without starting
 another backend.
 
-To skip the dialog, for example when scripting, set `VOX_BACKEND=kilo` or
-`VOX_BACKEND=local`:
+To skip the dialog, for example when scripting, set `VOX_BACKEND=kilo`,
+`VOX_BACKEND=local`, or `VOX_BACKEND=needle`:
 
 ```bash
 VOX_BACKEND=local vox-notch --task "What is 2 + 2?"
+VOX_BACKEND=needle vox-notch --task "Click ALPHA"
 ```
 
 ## Configuration
@@ -130,12 +162,20 @@ VOX_BACKEND=local vox-notch --task "What is 2 + 2?"
 | `VOX_LLAMA_PORT` | `8080` | Local server port |
 | `VOX_LLAMA_LOG` | `~/.local/state/vox-notch/llama-server.log` | Local server log |
 | `VOX_WARMUP` | `1` | Prefill the static prompt prefix into the local KV cache at startup (`0` disables) |
-| `VOX_BACKEND` | ask in dialog | Install launcher only: `kilo` or `local` skips the dialog (autostart uses `kilo`) |
+| `VOX_BACKEND` | ask in dialog | Install launcher only: `kilo`, `local`, or `needle` skips the dialog (autostart uses `kilo`) |
+| `VOX_NEEDLE_DIR` | `$XDG_DATA_HOME/vox-notch/models` | Directory containing `needle3.cact` and `whistle.cact` |
+| `VOX_NEEDLE_CONF` | `0.5` | Minimum confidence for non-triggered Needle calls |
+| `VOX_NEEDLE_THREADS` | `4` | Cactus CPU threads |
+| `VOX_NEEDLE_LANG` | `en` | Whistle language |
+| `VOX_NEEDLE_MAX_TOKENS` | `256` | Planner decode cap |
+| `VOX_NEEDLE_DEBUG` | `0` | Log raw engine JSON per turn |
+| `VOX_NEEDLE_BENCH_N` | `20` | `--needle-bench` iteration count |
 
-The installed launcher loads shared `env`, then `kilo.env` or `local.env`;
-profile values override shared ones. `VOX_BACKEND=kilo` or
-`VOX_BACKEND=local` skips the launch dialog; CLI options such as `--task` skip
-it too and use only shared `env` unless `VOX_BACKEND` is set. With Local
+The installed launcher loads shared `env`, then `kilo.env`, `local.env`, or
+`needle.env`; profile values override shared ones. `VOX_BACKEND=kilo`,
+`VOX_BACKEND=local`, or `VOX_BACKEND=needle` skips the launch dialog; CLI
+options such as `--task` skip it too and use only shared `env` unless
+`VOX_BACKEND` is set. With Local
 selected, `KILO_BASE_URL` points to the local server and VoxNotch starts `llama-server` with
 `-c 4096 --jinja --temp 0 --reasoning off -t 4 -tb 4 -dev Vulkan0 -ngl 99`,
 shows `LOADING MODEL…` in the notch while it loads, and kills it when the
@@ -164,11 +204,19 @@ Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
   while the model thinks.
 - **Face:** a GTK4 + `gtk4-layer-shell` overlay pill on the top-center overlay
   layer that never takes keyboard focus and is masked out of OCR.
+- **Needle:** one in-process Cactus engine runs Whistle STT on the utterance,
+  normalizes the transcript (quoting typed literals), then plans with Needle 3
+  over five tools (`open_app`, `press_key`, `type_text`, `click`, `annotate`)
+  with regex triggers and confidence/grounding gating. Every call resolves
+  against OCR/coordinates/keys before any side effect. No network and no
+  `llama-server`. See [docs/SPEC-NEEDLE.md](docs/SPEC-NEEDLE.md).
 
 ## Tests
 
 ```bash
 ./build/vox-selftest
+./build/vox-needle-test
+VOX_NEEDLE_DIR="${VOX_NEEDLE_DIR:-$HOME/.local/share/vox-notch/models}" ./build/vox-needle-matrix
 ./tests/e2e.sh
 ```
 
@@ -212,6 +260,11 @@ Local `LFM3-Omni-2B` result (33 runs, 3 per task, strict checks): 33/33 passed,
 12.98 s cold first task). See [docs/SPEC.md](docs/SPEC.md) §13 for the failure
 analysis and prompt fixes that got there.
 
+`tests/eval-needle.sh` runs the same strict 11-task fixture eval with
+`VOX_BACKEND=needle` and no `llama-server`; see
+[docs/NEEDLE-BENCH.md](docs/NEEDLE-BENCH.md) for measured accuracy, latency,
+planner matrix, ASR fixtures, and caveats.
+
 ## Limitations
 
 - KDE Plasma 6 on Wayland only.
@@ -225,6 +278,12 @@ analysis and prompt fixes that got there.
   make it loop.
 - While running, VoxNotch controls the mouse and keyboard and listens on the
   microphone; stop it on sensitive sessions.
+- Needle refuses questions, deictic references ("click the second one"), and
+  non-tool chat by design; use Kilo or Local for those. Its startup is
+  ~1.5–2.1 s (engine load), and existing voice fixtures are synthetic espeak,
+  so Whistle accuracy on real voices is not yet measured. Spoken replies
+  (TTS) are deferred.
 
 See [docs/SPEC.md](docs/SPEC.md) for architecture, tool API, latency
-measurements, local-model benchmark, test evidence, and design notes.
+measurements, local-model benchmark, test evidence, and design notes, and
+[docs/SPEC-NEEDLE.md](docs/SPEC-NEEDLE.md) for the Needle backend.

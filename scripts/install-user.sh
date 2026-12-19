@@ -12,8 +12,23 @@ for arg in "$@"; do
 done
 
 cd "$(dirname "$0")/.."
+NEEDLE_READY=0
+if [ -f third_party/cactus/linux-x86_64/libcactus.a ] &&
+   [ -f third_party/cactus/libcxx/usr/lib64/libc++.so.1 ] &&
+   [ -f third_party/cactus/libcxx/usr/include/c++/v1/vector ]; then
+    NEEDLE_READY=1
+    if [ -f build/CMakeCache.txt ] && ! grep -q '^CMAKE_CXX_COMPILER:.*clang' build/CMakeCache.txt; then
+        rm -rf build/CMakeCache.txt build/CMakeFiles
+    fi
+fi
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build build -j"$(nproc)" >/dev/null
+NEEDLE_BUILT=0
+if [ "$NEEDLE_READY" = 1 ] && [ -f build/libc++.so.1 ] && [ -f build/libc++abi.so.1 ] &&
+   [ -f build/CMakeFiles/vox-notch.dir/src/needle.cpp.o ] &&
+   ! grep -q '^VOX_NEEDLE:BOOL=OFF' build/CMakeCache.txt; then
+    NEEDLE_BUILT=1
+fi
 
 BIN_DIR="$HOME/.local/bin"
 LIB_DIR="$HOME/.local/lib/vox-notch"
@@ -26,6 +41,12 @@ AUTOSTART_DIR="$CONFIG_HOME/autostart"
 mkdir -p "$BIN_DIR" "$LIB_DIR" "$APPS_DIR" "$ICON_DIR" "$CONF_DIR" "$AUTOSTART_DIR"
 
 install -m 0755 build/vox-notch "$LIB_DIR/vox-notch"
+if [ "$NEEDLE_BUILT" = 1 ]; then
+    install -m 0755 build/libc++.so.1 build/libc++abi.so.1 "$LIB_DIR/"
+    touch "$LIB_DIR/needle-enabled"
+else
+    rm -f "$LIB_DIR/needle-enabled" "$LIB_DIR/libc++.so.1" "$LIB_DIR/libc++abi.so.1"
+fi
 install -m 0644 assets/vox-notch.svg "$ICON_DIR/vox-notch.svg"
 
 cat >"$BIN_DIR/vox-notch" <<'EOF'
@@ -37,15 +58,17 @@ if [ -r "$CONF_DIR/env" ]; then
     set +a
 fi
 
+APP="$HOME/.local/lib/vox-notch/vox-notch"
 backend="${VOX_BACKEND:-}"
 if [ -z "$backend" ] && [ "$#" -eq 0 ]; then
     if ! command -v kdialog >/dev/null 2>&1; then
-        echo "vox-notch: kdialog is required to choose a backend; set VOX_BACKEND=kilo or local" >&2
+        echo "vox-notch: kdialog is required to choose a backend; set VOX_BACKEND=kilo, local or needle" >&2
         exit 1
     fi
     backend=$(kdialog --title "VoxNotch" --menu "Choose the AI backend:" \
         kilo "1. Kilo (cloud, fast)" \
-        local "2. Local (on-device)") || exit 0
+        local "2. Local (on-device)" \
+        needle "3. Needle (on-device, extreme speed)") || exit 0
 fi
 
 case "$backend" in
@@ -79,6 +102,31 @@ case "$backend" in
             exit 1
         fi
         ;;
+    needle)
+        unset KILO_BASE_URL KILO_MODEL KILO_STT_MODEL KILO_API_KEY KILO_MAX_STEPS KILO_TIMEOUT_S
+        unset VOX_LLAMA_SERVER VOX_LLAMA_MODEL VOX_LLAMA_MMPROJ VOX_LLAMA_DEVICE VOX_LLAMA_NGL VOX_LLAMA_PORT VOX_LLAMA_LOG
+        export VOX_BACKEND=needle
+        if [ -r "$CONF_DIR/needle.env" ]; then
+            set -a
+            . "$CONF_DIR/needle.env"
+            set +a
+        fi
+        needle_dir="${VOX_NEEDLE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/vox-notch/models}"
+        needle_err=""
+        if [ ! -f "$HOME/.local/lib/vox-notch/needle-enabled" ]; then
+            needle_err="Needle support is not built. Run scripts/fetch-cactus.sh, then reinstall."
+        elif [ ! -r "$needle_dir/needle3.cact" ] || [ ! -r "$needle_dir/whistle.cact" ]; then
+            needle_err="Needle models not found in $needle_dir. Run scripts/fetch-cactus.sh."
+        fi
+        if [ -n "$needle_err" ]; then
+            if command -v kdialog >/dev/null 2>&1; then
+                kdialog --title "VoxNotch" --error "$needle_err" || true
+            else
+                echo "vox-notch: $needle_err" >&2
+            fi
+            exit 1
+        fi
+        ;;
     "")
         ;;
     *)
@@ -87,7 +135,6 @@ case "$backend" in
         ;;
 esac
 
-APP="$HOME/.local/lib/vox-notch/vox-notch"
 if [ "$#" -gt 0 ]; then
     exec "$APP" "$@"
 fi
@@ -125,7 +172,7 @@ chmod 0755 "$BIN_DIR/vox-notch-stop"
 if [ ! -e "$CONF_DIR/env" ]; then
     cat >"$CONF_DIR/env" <<'EOF'
 # Shared settings for VoxNotch. Restart it after editing.
-# Backend settings live in kilo.env and local.env.
+# Backend settings live in kilo.env, local.env and needle.env.
 # KILO_API_KEY=your_key_here
 # KILO_MAX_STEPS=6
 # KILO_TIMEOUT_S=
@@ -147,6 +194,17 @@ VOX_LLAMA_MODEL="$HOME/models/lfm3-omni-2b/LFM3-Omni-2B-Q4_K_M.gguf"
 VOX_LLAMA_MMPROJ="$HOME/models/lfm3-omni-2b/mmproj-LFM3-Omni-2B-Q8_0.gguf"
 VOX_LLAMA_DEVICE=Vulkan0
 VOX_LLAMA_NGL=99
+EOF
+fi
+if [ ! -e "$CONF_DIR/needle.env" ]; then
+    cat >"$CONF_DIR/needle.env" <<'EOF'
+# Needle backend settings. Run scripts/fetch-cactus.sh to download the models.
+# VOX_NEEDLE_DIR="$HOME/.local/share/vox-notch/models"
+# VOX_NEEDLE_CONF=0.5
+# VOX_NEEDLE_THREADS=4
+# VOX_NEEDLE_LANG=en
+# VOX_NEEDLE_MAX_TOKENS=256
+# VOX_NEEDLE_DEBUG=0
 EOF
 fi
 

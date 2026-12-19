@@ -299,7 +299,11 @@ bool Input::resolve_key(const std::string& raw, int& code, bool& shift) {
     return false;
 }
 
-std::string Input::key(const std::string& combo) {
+bool Input::parse_combo(const std::string& combo, std::vector<int>& mods, int& keycode, bool& shift,
+                        bool& single_modifier, std::string& error) {
+    mods.clear();
+    shift = false;
+    single_modifier = false;
     std::vector<std::string> parts;
     size_t start = 0;
     while (start <= combo.size()) {
@@ -310,28 +314,54 @@ std::string Input::key(const std::string& combo) {
         if (plus == combo.size()) break;
         start = plus + 1;
     }
-    if (parts.empty()) return "empty key combo";
+    if (parts.empty()) {
+        error = "empty key combo";
+        return false;
+    }
 
-    std::vector<int> mods;
-    int keycode = 0;
-    bool shift = false;
     if (parts.size() == 1) {
         int m = modifier_code(lower(parts[0]));
         if (m) {
             keycode = m;
+            single_modifier = true;
         } else if (!resolve_key(parts[0], keycode, shift)) {
-            return "unknown key: " + parts[0];
+            error = "unknown key: " + parts[0];
+            return false;
         }
-        if (shift) mods.push_back(KEY_LEFTSHIFT);
     } else {
         for (size_t i = 0; i + 1 < parts.size(); ++i) {
             int m = modifier_code(lower(parts[i]));
-            if (!m) return "unknown modifier: " + parts[i];
+            if (!m) {
+                error = "unknown modifier: " + parts[i];
+                return false;
+            }
             mods.push_back(m);
         }
-        if (!resolve_key(parts.back(), keycode, shift)) return "unknown key: " + parts.back();
-        if (shift) mods.push_back(KEY_LEFTSHIFT);
+        if (!resolve_key(parts.back(), keycode, shift)) {
+            error = "unknown key: " + parts.back();
+            return false;
+        }
     }
+    error.clear();
+    return true;
+}
+
+bool Input::validate_key_combo(const std::string& combo, std::string& error) {
+    std::vector<int> mods;
+    int keycode = 0;
+    bool shift = false;
+    bool single_modifier = false;
+    return parse_combo(combo, mods, keycode, shift, single_modifier, error);
+}
+
+std::string Input::key(const std::string& combo) {
+    std::vector<int> mods;
+    int keycode = 0;
+    bool shift = false;
+    bool single_modifier = false;
+    std::string error;
+    if (!parse_combo(combo, mods, keycode, shift, single_modifier, error)) return error;
+    if (shift) mods.push_back(KEY_LEFTSHIFT);
 
     for (int m : mods) {
         emit(kbd_fd_, EV_KEY, m, 1);
@@ -339,7 +369,7 @@ std::string Input::key(const std::string& combo) {
     }
     emit(kbd_fd_, EV_KEY, keycode, 1);
     syn(kbd_fd_);
-    int hold = (parts.size() == 1 && modifier_code(lower(parts[0]))) ? 45 : 22;
+    int hold = single_modifier ? 45 : 22;
     std::this_thread::sleep_for(std::chrono::milliseconds(hold));
     emit(kbd_fd_, EV_KEY, keycode, 0);
     syn(kbd_fd_);
