@@ -81,13 +81,16 @@ bool Screen::init(std::string& err) {
         return false;
     }
     Shot probe;
-    if (!capture(probe)) {
-        err = "screen capture via org.kde.KWin.ScreenShot2 failed";
-        return false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (capture(probe)) {
+            width_ = probe.w;
+            height_ = probe.h;
+            return true;
+        }
+        usleep(100000);
     }
-    width_ = probe.w;
-    height_ = probe.h;
-    return true;
+    err = "screen capture via org.kde.KWin.ScreenShot2 failed";
+    return false;
 }
 
 bool Screen::capture(Shot& out, bool include_cursor) {
@@ -179,7 +182,12 @@ const ScreenIndex& Screen::index(const Rect& mask, bool fresh) {
     cache_valid_ = false;
     cache_ = ScreenIndex{};
     Shot shot;
-    if (!capture(shot)) {
+    bool captured = false;
+    for (int attempt = 0; attempt < 3 && !captured; ++attempt) {
+        captured = capture(shot);
+        if (!captured) usleep(80000);
+    }
+    if (!captured) {
         cache_.ms = static_cast<long>(now_ms() - t0);
         return cache_;
     }

@@ -44,7 +44,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-Artifacts: `build/vox-notch`, `build/vox-selftest`, `build/vox-test-window`.
+Artifacts: `build/vox-notch`, `build/vox-selftest`, `build/vox-test-window`,
+`build/vox-eval-window`.
 
 ## Install
 
@@ -145,12 +146,12 @@ Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
   capture thread; an energy VAD with adaptive noise floor segments utterances
   and pushes them into a small FIFO while a worker thread runs tasks one by
   one. Speech during a task is kept and runs immediately after the current one.
-- **Brain:** each request starts with the OCR screen snapshot, then the WAV as
-  `input_audio` (or the typed task), plus the tool schema and
-  `reasoning: {enabled: false}` over one reusable HTTP connection. Responses
-  stream as SSE; each tool call executes as soon as its arguments complete, so
-  actions overlap the rest of the model reply. Actions and the final
-  `done(reply)` are normally batched into one reply.
+- **Brain:** each request carries the OCR screen snapshot (before the audio for
+  voice requests; alongside the task text for typed requests), plus the tool
+  schema and `reasoning: {enabled: false}` over one reusable HTTP connection.
+  Responses stream as SSE; each tool call executes as soon as its arguments
+  complete, so actions overlap the rest of the model reply. Actions and the
+  final `done(reply)` are normally batched into one reply.
 - **Hands:** a virtual pointer and keyboard on `/dev/uinput`; clicks animate
   the cursor smoothly to target coordinates.
 - **Eyes:** KWin ScreenShot2 returns raw RGBA in ~20 ms; OCR runs via `ffmpeg`
@@ -176,6 +177,37 @@ and queued execution:
 KILO_E2E=1 ./tests/e2e.sh
 ```
 
+## Evaluation
+
+`tests/eval-local.sh` benchmarks the local model end-to-end on a controlled
+fullscreen GTK fixture (`tests/eval-window.cpp`) with real mouse and keyboard
+input. It needs an idle KDE Plasma 6 Wayland session, `/dev/uinput`, and the
+local model configured in `~/.config/vox-notch/local.env`; `python3` is used
+for the summary. The script starts `llama-server` if port 8080 has none, keeps
+it loaded across tasks, and kills only the server it started.
+
+```bash
+./tests/eval-local.sh                    # 3 runs per task
+RUNS=5 ./tests/eval-local.sh             # more repeats for reliability
+EVAL_TASKS=click_three,type_math_return RUNS=1 ./tests/eval-local.sh
+```
+
+- **Suites:** mouse (5 tasks: single clicks, ordered two- and three-click
+  sequences, SUBMIT), keyboard (5: typing, symbols, typing + Return, Ctrl+S),
+  and mixed (type + click SUBMIT). Success checks are strict: missing actions,
+  extra clicks, or extra Return/typing fail.
+- **Metrics:** accuracy (pass rate per task/group), speed (median and p95
+  agent latency; snapshot OCR and model time included in `eval-results.json`),
+  and reliability (per-task `stable`/`flaky`/`failed` across repeated runs).
+- **Output:** per-run log, table report, and `build/eval-results.json`.
+  Artifacts stay under `${TMPDIR:-/tmp}/vox-eval-<pid>`; override `RUNS`,
+  `TASK_TIMEOUT`, `EVAL_TASKS`, and `EVAL_OUT` as needed.
+
+Local `LFM3-Omni-2B` result (33 runs, 3 per task, strict checks): 33/33 passed,
+11/11 tasks stable, median agent latency 5.64 s (p95 8.90 s, including the
+12.98 s cold first task). See [docs/SPEC.md](docs/SPEC.md) §13 for the failure
+analysis and prompt fixes that got there.
+
 ## Limitations
 
 - KDE Plasma 6 on Wayland only.
@@ -183,9 +215,10 @@ KILO_E2E=1 ./tests/e2e.sh
   higher limits.
 - Screen grounding relies on OCR; free gateway vision was unavailable during
   development.
-- Local LFM3-Omni-2B (managed with the `VOX_LLAMA_*` variables) works for
-  basic tasks but cold prompts are slow and tool calling is less reliable than
-  the gateway.
+- Local LFM3-Omni-2B passes the clean eval fixture reliably with the compact
+  local prompt and batched few-shot examples, but cold prompts are slow, voice
+  ASR is weak, and noisy real-desktop OCR or `click_text` failures can still
+  make it loop.
 - While running, VoxNotch controls the mouse and keyboard and listens on the
   microphone; stop it on sensitive sessions.
 

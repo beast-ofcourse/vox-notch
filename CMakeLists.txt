@@ -52,3 +52,6 @@ target_link_libraries(vox-selftest PRIVATE PkgConfig::GIO Threads::Threads)
 
 add_executable(vox-test-window tests/test_window.cpp)
 target_link_libraries(vox-test-window PRIVATE PkgConfig::GTK4)
+
+add_executable(vox-eval-window tests/eval_window.cpp)
+target_link_libraries(vox-eval-window PRIVATE PkgConfig::GTK4)

@@ -186,9 +186,55 @@ std::string action_detail(const std::string& name, const json& args) {
     return name + " " + s;
 }
 
+// LFM3 only batches several tool calls in one reply when shown batched
+// examples, and copies the action count of the most recent example.
+void append_local_examples(json& messages) {
+    const std::string screen =
+        "Current visible screen 1280x720 on-device OCR snapshot ('x,y: text' lines with center "
+        "coordinates):\n122,88: Sample window\n320,240: ALPHA\n320,320: BETA\n320,400: GAMMA\n";
+    auto call = [](const char* id, const char* name, const json& args) {
+        return json{{"id", id},
+                    {"type", "function"},
+                    {"function", {{"name", name}, {"arguments", args.dump()}}}};
+    };
+    auto exchange = [&](const char* task, const json& calls, const json& results) {
+        messages.push_back({{"role", "user"}, {"content", std::string("Task: ") + task + "\n\n" + screen}});
+        messages.push_back({{"role", "assistant"}, {"content", ""}, {"tool_calls", calls}});
+        for (size_t i = 0; i < results.size(); ++i) {
+            messages.push_back({{"role", "tool"}, {"tool_call_id", calls[i]["id"]}, {"content", results[i]}});
+        }
+    };
+    exchange("Type 5+5 and press Return.",
+             json::array({call("ex1", "type", {{"text", "5+5"}}),
+                          call("ex2", "key", {{"combo", "Return"}}),
+                          call("ex3", "done", {{"reply", "Typed 5+5 and pressed Return."}})}),
+             json::array({"ok: typed 3 chars", "ok: pressed Return", "ok: task finished"}));
+    exchange("Click ALPHA, then click BETA.",
+             json::array({call("ex4", "click_text", {{"text", "ALPHA"}}),
+                          call("ex5", "click_text", {{"text", "BETA"}}),
+                          call("ex6", "done", {{"reply", "Clicked ALPHA and BETA."}})}),
+             json::array({"ok: clicked \"ALPHA\" at 320,240", "ok: clicked \"BETA\" at 320,320",
+                          "ok: task finished"}));
+    exchange("Type hello into the text field.",
+             json::array({call("ex7", "type", {{"text", "hello"}}),
+                          call("ex8", "done", {{"reply", "Typed hello."}})}),
+             json::array({"ok: typed 5 chars", "ok: task finished"}));
+}
+
 }  // namespace
 
 std::string Agent::system_prompt() {
+    if (cfg_.local_model) {
+        return "You are VoxNotch, a desktop agent. Respond only by calling the provided tools, never "
+               "with plain text or function-call syntax. Never reply with the bare word 'done'; call "
+               "the done tool. The user message gives the task and the current screen OCR lines "
+               "('x,y: text' with center coordinates). Use click_text with the exact visible "
+               "label to click buttons, click for coordinates, type for literal text, key for "
+               "shortcuts such as Return or ctrl+s, launch for apps. Tasks can require several "
+               "actions: execute every requested action (for example, for 'type ... and press "
+               "Return' call type(...) and key(\"Return\")), then call done(reply). Put all actions "
+               "and done in the same reply.";
+    }
     return "You are the planner of a minimal, ultra-fast voice computer-use assistant on a KDE Plasma "
            "Wayland desktop. The user's request arrives as speech audio (or text) together with a "
            "current on-device OCR snapshot of the visible screen. Act immediately with tool calls; "
@@ -299,6 +345,7 @@ void Agent::run_loop(const json& user_content, const char* mode) {
     double t0 = now_ms();
     json messages = json::array();
     messages.push_back({{"role", "system"}, {"content", system_prompt()}});
+    if (cfg_.local_model) append_local_examples(messages);
     messages.push_back({{"role", "user"}, {"content", user_content}});
     json tools = tool_defs();
     std::string final_reply = "Done.";

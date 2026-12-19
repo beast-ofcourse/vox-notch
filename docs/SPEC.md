@@ -85,6 +85,9 @@ center of the screen.
 | `src/agent.{hpp,cpp}` | System prompt, tool schema, tool execution, agent loop, launch helpers |
 | `src/overlay.{hpp,cpp}` | GTK4 + layer-shell notch window, CSS, UI update tick |
 | `src/ui.hpp` | Thread-safe UI model shared between worker and GTK main loop |
+| `tests/eval_window.cpp` | Fullscreen GTK fixture that records clicks, typed text, Return and Ctrl+S markers |
+| `tests/eval-local.sh` | Local-model benchmark runner: suites, repeated runs, strict checks, JSON output |
+| `tests/eval_report.py` | Accuracy, latency and stability summary for eval runs |
 
 ## 4. Fast path
 
@@ -111,12 +114,14 @@ center of the screen.
    running task owns `Screen`.
 5. The task worker joins that prefetch (or runs OCR synchronously if none was
    started, e.g. a typed `--task` or a queued mid-task utterance), formats the
-   visible text as `x,y: text` lines (up to 2400 chars), and sends it **first**
-   as the request's initial text content. It is followed by the utterance as
-   an `input_audio` content part, or the typed task, plus the tool schema and
-   `reasoning: {enabled: false}`, `temperature: 0`, `max_tokens: 420`. Requests
-   go through one persistent libcurl easy handle, reusing TCP/TLS connections
-   and DNS results across steps and tasks.
+   visible text as `x,y: text` lines (up to 2400 chars), and sends it with the
+   request: **first**, followed by the utterance as an `input_audio` content
+   part for voice; after the task text (`Task: ...\n\n<snapshot>`) for typed
+   tasks. Requests also carry the tool schema and `reasoning: {enabled: false}`,
+   `temperature: 0`, `max_tokens: 420`. Requests go through one persistent
+   libcurl easy handle, reusing TCP/TLS connections and DNS results across
+   steps and tasks. For local models, `Agent::run_loop` prepends short batched
+   tool-call examples before the real user message (see §13).
 6. Responses stream as SSE. `KiloClient` parses each chunk and dispatches a
    tool call as soon as its arguments form a complete JSON object, so actions
    execute while the rest of the reply is still streaming. Independent calls
@@ -411,13 +416,86 @@ Tool calling and accuracy findings:
   with OCR text instead of typing; "Click … PRESS ME" emitted an invalid
   coordinate (`click(500, 900)`) and never wrote the fixture marker.
 
-Verdict: LFM3-Omni-2B is not a reliable drop-in local backend on this
-hardware. Cold prefill is 5.5–15 s, generation is ~11 tok/s on Vulkan, ASR
-mangles task phrasing, and tool-call formatting is prompt-fragile. The Kilo
-gateway remains the default. Next local candidates: split `whisper.cpp`
-(base/small) STT + a small text tool-calling planner (e.g. Qwen3 0.6B/1.7B),
-or EdgeIn-Omni-2B, with a configurable system-prompt/`tool_choice` override
-added only once one of them passes the voice fixtures.
+### Local-model task evaluation (2026-12-19)
+
+`tests/eval-local.sh` benchmarks the app end-to-end against a controlled
+fullscreen GTK fixture (`build/vox-eval-window`). Every attempt gets a fresh
+window, runs `vox-notch --task ... --linger 20`, and checks marker files
+written by real clicks, typing, Return and Ctrl+S. Checks are strict: missing
+actions, extra clicks, extra Return activation, extra text, or wrong click
+order fail. `RUNS` repeats each task; the report separates snapshot OCR time
+from model/tool time and records per-task stability (`stable` if all repeats
+pass, `flaky` if some, `failed` if none).
+
+Suite (11 tasks): mouse 5 (`click_alpha`, `click_gamma`, `click_submit`,
+`click_two` ALPHA→BETA, `click_three` GAMMA→ALPHA→BETA), keyboard 5
+(`type_hello` "hello world", `type_symbols` "Hello, World! 123",
+`type_math_return` `12*8` + Return, `type_sentence_return` "open source" +
+Return, `press_ctrl_s`), mixed 1 (`type_then_submit` type "hello" + click
+SUBMIT).
+
+Final result — local `LFM3-Omni-2B-Q4_K_M`, `llama-server` started by the
+script (Vulkan0, `-c 4096 --jinja --temp 0 --reasoning off`), `RUNS=3`,
+`KILO_MAX_STEPS=20`, 33 attempts:
+
+| Group | Pass | Median agent | p95 agent | Stable tasks |
+| --- | --- | --- | --- | --- |
+| mouse | 15/15 | 5.43 s | 12.98 s (includes cold first task; warm 4.2–8.0 s) | 5/5 |
+| keyboard | 15/15 | 5.02 s | 6.88 s | 5/5 |
+| mixed | 3/3 | 5.89 s | 6.52 s | 1/1 |
+| **overall** | **33/33** | **5.64 s** | **8.90 s** | **11/11** |
+
+Median wall time 6.52 s (≈0.87 s process/UI startup), median OCR snapshot
+0.34 s, zero loops and zero screen-capture errors. The 12.98 s cold first task
+is mostly empty-prefix prompt prefill; the rest reuse the cached examples.
+Per-click work with `click_text` re-OCRs after each click (~0.33 s each), so
+the three-click task takes ~8 s in one round trip versus ~4.6 s for one click.
+
+What was wrong with "see first and do task" and what changed:
+
+1. **The gateway prompt contract broke local tool calling.** Attaching the
+   snapshot and the long gateway prompt gave `6/27` (22%) on the original
+   9-task suite (mouse 0/12, keyboard 3/12, mixed 3/3). The 2B model answered
+   with plain text ("Clicked ALPHA"), literal pseudo-calls
+   (`click_text("768,523")`), or misread the task; it did not use the snapshot
+   to act. A compact local-only system prompt (short tool-use rules, no long
+   gateway examples) fixed the format: `21/27` (78%), mouse `11/12`, keyboard
+   `7/12`. Remaining failures were planning, not OCR.
+2. **The local model plans one action at a time and stops early.** With prose
+   instructions, "Type 12*8 and press Return" called `type("12*8")` and then
+   `done("... pressed Return")` without ever calling `key("Return")`, or sent
+   a second-round click at the wrong button. Appending batched few-shot
+   tool-call exchanges in the message history (`type` + `key(Return)` + `done`
+   for the keyboard case; `click_text` + `click_text` + `done` for mouse
+   clicks) made it emit all calls in one reply. The mouse example also
+   switched it from raw coordinates (which once clicked the title line
+   instead of GAMMA) to exact-label `click_text`.
+3. **Example action count leaks into unrelated tasks.** Two examples that each
+   had two actions plus `done` made the model add unrequested actions after
+   typing (an extra Return, or a stray SUBMIT click) — invisible if a check
+   only compares the final text, but a real side effect. Putting a
+   single-action example last (`type("hello")` + `done`) anchors the action
+   count; with strict checks the suite went to `33/33` with no extra clicks,
+   keys or text. Order and length of the examples matter as much as their
+   content for this model.
+4. **KWin capture occasionally failed at startup.** One eval attempt died on
+   `ScreenShot2 failed` before planning. `Screen::init` now retries capture 4×
+   at 100 ms and `Screen::index` retries 3× at 80 ms; the final 33 runs had no
+   capture failures.
+
+Remaining limits of this result: the fixture is a clean, high-contrast window
+with five OCR lines, so it measures tool planning and input reliability, not
+noisy browser OCR or dense screens. Real-desktop OCR failures can still send
+the model into `click_text` retry loops; the local prompt is for typed tasks
+(voice still pays cold prefill and weak LFM3 ASR); and each additional example
+adds cold-prefill tokens. Next local steps: a noisy/dense OCR fixture, a
+repeated-failure loop guard, and a split `whisper.cpp` + small text planner.
+
+Verdict from the earlier voice/raw-model benchmark still applies to audio:
+LFM3-Omni-2B is slow cold, mangles task phrasing through ASR, and is
+prompt-fragile. For clean screen-first text tasks on this hardware it is now
+reliable (33/33 strict) but slower than the gateway (`5.64 s` median agent
+latency vs `~0.8–2.2 s` gateway loops) because of Vulkan generation speed.
 
 ## 14. E2E test plan and evidence
 
@@ -434,6 +512,7 @@ added only once one of them passes the voice fixtures.
 | Cursor visibility | KWin capture with `include-cursor: true` after animated click | Cursor arrow visible inside the target X11 window at the clicked coordinates; xlog2 reports root 875,500 for logical 700,400 (×1.25 physical) |
 | Rate-limit handling | Exhaust anonymous free quota | Overlay shows concise limit message; raw error logged |
 | Focus isolation | Overlay shown during typing/click tests | Keyboard/click events land in the targeted window; overlay never takes focus |
+| Local-model eval | `RUNS=3 ./tests/eval-local.sh` with local LFM3-Omni-2B, strict marker checks | 33/33 pass, 11/11 tasks stable, 0 loops; median agent 5.64 s, p95 8.90 s (§13) |
 
 Not yet verified/known limits:
 
@@ -472,14 +551,28 @@ Not yet verified/known limits:
    restores listening state/UI could be added.
 8. **Placeholder protocol coverage.** Scrolling and non-ASCII paste paths need
    dedicated E2E fixtures.
-9. **Offline model quality.** LFM3-Omni-2B on llama.cpp is too slow cold,
-   weak at ASR and prompt-fragile at tool calling (see §13), although the app
-   can now manage its server lifecycle. The gateway remains the faster, more
-   reliable default. Next: evaluate a split `whisper.cpp` + small text
-   planner, or EdgeIn-Omni-2B.
+9. **Offline model quality.** LFM3-Omni-2B on llama.cpp passes the clean
+   local task eval (33/33 strict, §13) with a compact prompt and ordered
+   batched few-shot examples, but cold prefill is slow, voice ASR mangles
+   phrasing, and noisy real-desktop OCR can still trigger retry loops. The
+   gateway remains the faster default. Next: evaluate a split `whisper.cpp` +
+   small text planner, a noisy/dense OCR eval fixture, and a repeated-failure
+   loop guard.
 
 ## 16. Changelog
 
+- **2026-12-19 — local-model eval + screen-first flow fixes**
+  - Added `vox-eval-window`, `tests/eval_report.py`, and `tests/eval-local.sh`:
+    11 mouse-heavy/keyboard-heavy/mixed tasks with strict side-effect checks,
+    repeated runs, per-task stability, median/p95 agent latency, snapshot vs
+    model time, JSON results, and self-managed local `llama-server`.
+  - Local backend now uses a compact LFM3-specific system prompt and ordered
+    batched tool-call examples (keyboard multi-action, mouse multi-click,
+    single-action last). This fixed plain-text replies, missing Return keys,
+    and unrequested clicks/keys; local eval went from 6/27 to 33/33 strict
+    passes with no loops.
+  - KWin capture retries on startup and during OCR indexing to avoid
+    transient `ScreenShot2` failures.
 - **2026-12-19 — screen-first planning**
   - Every task now starts with a local OCR snapshot attached as the first
     content part before the model plans. The snapshot is prefetched when VAD
