@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -64,6 +65,8 @@ bool LiveCapture::start(std::string& err) {
         return false;
     }
     if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() == 1) _exit(1);
         int out = fcntl(p[1], F_DUPFD, 3);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {

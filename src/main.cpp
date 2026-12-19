@@ -19,6 +19,7 @@
 #include "overlay.hpp"
 #include "screen.hpp"
 #include "ui.hpp"
+#include "utterance_queue.hpp"
 #include "util.hpp"
 
 namespace {
@@ -306,49 +307,54 @@ int main(int argc, char** argv) {
         return false;
     };
 
+    UtteranceQueue queue(8);
     std::thread worker;
     if (mode == "live") {
         worker = std::thread([&] {
             if (!wait_local_model()) return;
-            for (;;) {
-                LiveCapture cap;
-                if (!cap.start(err)) {
-                    klog("ERROR capture: %s", err.c_str());
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                    continue;
-                }
-                // Skip the stream's startup transient so it cannot trip the VAD.
-                int16_t warmup[kFrameSamples];
-                for (int i = 0; i < 10; ++i) {
-                    if (!cap.read_frame(warmup)) break;
-                }
-                ui.set_phase(Phase::Listening, "");
-                klog("LISTEN ready");
-                Vad vad;
-                int16_t frame[kFrameSamples];
-                bool got_utterance = false;
-                while (cap.read_frame(frame)) {
-                    Vad::Kind ev = vad.feed(frame);
-                    if (ev == Vad::Kind::Started) {
-                        klog("VAD speech_start");
-                        ui.set_phase(Phase::Hearing);
-                    } else if (ev == Vad::Kind::Ended) {
-                        auto utt = vad.take_utterance();
-                        klog("VAD speech_end dur_ms=%.0f", utt.size() * 1000.0 / kSampleRate);
-                        ui.set_phase(Phase::Thinking, "understanding…");
-                        cap.stop();
-                        agent.run_audio(utt);
-                        ui.set_phase(Phase::Listening, "");
-                        got_utterance = true;
-                        break;
+            ui.set_phase(Phase::Listening, "");
+            klog("LISTEN ready");
+            std::thread listener([&] {
+                std::string cap_err;
+                for (;;) {
+                    LiveCapture cap;
+                    if (!cap.start(cap_err)) {
+                        klog("ERROR capture: %s", cap_err.c_str());
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                        continue;
                     }
-                }
-                if (!got_utterance) {
+                    // Skip the stream's startup transient so it cannot trip the VAD.
+                    int16_t warmup[kFrameSamples];
+                    bool warmed = true;
+                    for (int i = 0; i < 10; ++i) {
+                        if (!cap.read_frame(warmup)) {
+                            warmed = false;
+                            break;
+                        }
+                    }
+                    if (warmed) klog("CAPTURE ready");
+                    Vad vad;
+                    int16_t frame[kFrameSamples];
+                    while (cap.read_frame(frame)) {
+                        Vad::Kind ev = vad.feed(frame);
+                        if (ev == Vad::Kind::Started) {
+                            klog("VAD speech_start");
+                            ui.set_phase(Phase::Hearing);
+                        } else if (ev == Vad::Kind::Ended) {
+                            auto utt = vad.take_utterance();
+                            klog("VAD speech_end dur_ms=%.0f", utt.size() * 1000.0 / kSampleRate);
+                            if (!queue.push(std::move(utt)))
+                                klog("WARN utterance dropped (queue full or closing)");
+                        }
+                    }
                     klog("WARN capture stream ended; restarting");
                     cap.stop();
                     std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 }
-            }
+            });
+            listener.detach();
+            std::vector<int16_t> utt;
+            while (queue.pop(utt)) agent.run_audio(utt);
         });
     } else {
         worker = std::thread([&] {
@@ -382,10 +388,15 @@ int main(int argc, char** argv) {
 
     overlay.run();
     ui.request_quit();
-    if (worker.joinable()) {
-        if (mode == "live") worker.detach();
-        else worker.join();
+    queue.close();
+    if (mode == "live") {
+        local_llm.stop();
+        klog("EXIT");
+        // Detached live threads may still be blocked in capture or network I/O;
+        // process teardown closes the uinput devices and kills parecord.
+        _exit(0);
     }
+    if (worker.joinable()) worker.join();
     local_llm.stop();
     input.shutdown();
     klog("EXIT");

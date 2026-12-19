@@ -15,15 +15,19 @@ find_package(Threads REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 
-# gtk4-layer-shell ships at runtime but its -devel headers are not installed on this
-# machine. The public C API is tiny and declared in src/overlay.cpp, so we link the
-# runtime library directly.
+# gtk4-layer-shell and libcurl ship at runtime but their -devel headers are not
+# installed on this machine. Only the small public C APIs declared in
+# src/overlay.cpp and src/http.cpp are used, so the runtime libraries are linked directly.
 find_library(GTK4_LAYER_SHELL_LIB
   NAMES gtk4-layer-shell libgtk4-layer-shell.so.0 libgtk4-layer-shell.so
   PATHS /usr/lib64 /usr/lib /usr/local/lib /usr/local/lib64)
+find_library(CURL_RUNTIME_LIB
+  NAMES curl libcurl.so.4 libcurl.so
+  PATHS /usr/lib64 /usr/lib /usr/local/lib /usr/local/lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
 
 add_executable(vox-notch
   src/main.cpp
+  src/http.cpp
   src/kilo.cpp
   src/local_llm.cpp
   src/audio.cpp
@@ -37,7 +41,10 @@ target_link_libraries(vox-notch PRIVATE PkgConfig::GTK4 PkgConfig::GIO Threads::
 if(NOT GTK4_LAYER_SHELL_LIB)
   message(FATAL_ERROR "libgtk4-layer-shell runtime library not found (needed for the notch overlay)")
 endif()
-target_link_libraries(vox-notch PRIVATE ${GTK4_LAYER_SHELL_LIB})
+if(NOT CURL_RUNTIME_LIB)
+  message(FATAL_ERROR "libcurl runtime library not found (needed for gateway requests)")
+endif()
+target_link_libraries(vox-notch PRIVATE ${GTK4_LAYER_SHELL_LIB} ${CURL_RUNTIME_LIB})
 
 add_executable(vox-selftest tests/selftest.cpp src/audio.cpp src/input.cpp src/screen.cpp)
 target_include_directories(vox-selftest PRIVATE src third_party)

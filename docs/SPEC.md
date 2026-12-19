@@ -7,18 +7,20 @@ center of the screen.
 
 ## 1. Goals
 
-- **Continuous, hands-free voice loop.** Always listening while idle; an
-  utterance ends when the speaker stops, and the next utterance is accepted
-  immediately after the task finishes.
+- **Continuous, hands-free voice loop.** Always listening, including while a
+  task is still running; an utterance ends when the speaker stops, and the
+  next utterance is captured, queued and executed immediately after the
+  current task finishes.
 - **Blazingly fast.** No separate speech-to-text round trip: the utterance WAV
-  goes straight to an audio-capable model that answers with tool calls. Simple
-  tasks complete in **one** model round trip, ~1.5–2.2 s from end of speech.
+  goes straight to an audio-capable model that answers with streamed tool
+  calls executed as they arrive. Simple tasks complete in **one** model round
+  trip, ~1.5–2.2 s from end of speech.
 - **Visible computer use.** Mouse movement is animated across the screen in
   software before each click; keyboard typing and shortcuts are injected as
   real input devices; app launches are real desktop launches.
 - **Minimal footprint.** One C++ binary, vendored JSON header, no runtime
   dependencies beyond what a KDE desktop already ships (GTK4 for the overlay,
-  `parecord`, `ffmpeg`, `tesseract`, `curl`, `gtk-launch`/`xdg-open`).
+  `parecord`, `ffmpeg`, `tesseract`, `libcurl`, `gtk-launch`/`xdg-open`).
 - **Two backends.** Choose **Kilo** (cloud, fast) or **Local** (on-device
   `llama-server`) in the launch dialog. Kilo uses the OpenAI-compatible
   gateway at `https://ai-gateway.kilo.ai/api/v1`, free models without an API
@@ -43,10 +45,16 @@ center of the screen.
 
 ```
  microphone ──parecord──▶ LiveCapture ──20 ms PCM frames──▶ Vad
+                       (capture thread, stays live during tasks)
                                                             │ utterance (16 kHz mono WAV)
                                                             ▼
+                                                   UtteranceQueue (bounded FIFO)
+                                                            │ next task, one at a time
+                                                            ▼
                                        KiloClient.chat(audio + tools) ◀──┐
+                                  (persistent HTTP, SSE streaming)        │
                                                             │ tool_calls │ tool results
+                                                            │ (executed mid-stream)
                                                             ▼            │
                                                        Agent loop ───────┘
                                                             │
@@ -55,19 +63,21 @@ center of the screen.
               launch()          Input (uinput)         Screen (KWin         Overlay (GTK4 +
          gtk-launch/xdg-open  pointer + keyboard    ScreenShot2 + OCR)     gtk4-layer-shell)
                               animated cursor,       tesseract --psm 6      notch pill, polled
-                              keys, type()           prefetched during     from UiModel
-                                                     LLM thinking
+                              keys, type()           prefetched while      from UiModel
+                                                     LLM thinks (per step)
 ```
 
 ### Source layout
 
 | File | Responsibility |
 | --- | --- |
-| `src/main.cpp` | CLI modes, live listening loop, replay/VAD/OCR/STT test modes |
+| `src/main.cpp` | CLI modes, continuous live listener + task worker wiring, replay/VAD/OCR/STT modes |
 | `src/config.hpp` | Environment configuration |
 | `src/util.hpp` | Timestamped logging, base64, string helpers |
 | `src/proc.hpp` | `fork`/`exec` capture helper with timeouts and non-blocking I/O |
-| `src/kilo.{hpp,cpp}` | Kilo gateway HTTP client (via `curl`), request retry, audio STT |
+| `src/http.{hpp,cpp}` | Reusable libcurl easy handle: keep-alive connections and streaming writes |
+| `src/kilo.{hpp,cpp}` | Kilo gateway client, SSE parsing with in-stream tool dispatch, retries, audio STT |
+| `src/utterance_queue.hpp` | Bounded thread-safe FIFO between capture and task worker |
 | `src/audio.{hpp,cpp}` | WAV encoder, WAV decode via `ffmpeg`, `parecord` capture, energy VAD |
 | `src/input.{hpp,cpp}` | `/dev/uinput` virtual pointer + keyboard, cursor animation, keymap |
 | `src/screen.{hpp,cpp}` | KWin ScreenShot2 over GDBus, PNG for OCR, tesseract TSV parser, text matcher |
@@ -77,24 +87,39 @@ center of the screen.
 
 ## 4. Fast path
 
-1. `parecord --raw --format=s16le --rate=16000 --channels=1 --latency-msec=20`
-   streams 640-byte (20 ms) frames from the default PulseAudio/PipeWire source;
-   the first 200 ms after each capture start are discarded so the stream's
-   startup transient cannot trip the VAD.
+1. A dedicated capture thread runs
+   `parecord --raw --format=s16le --rate=16000 --channels=1 --latency-msec=20`
+   continuously for the life of the process; the first 200 ms after each
+   capture start are discarded so the stream's startup transient cannot trip
+   the VAD. Capture never stops for a task and is restarted (after 200 ms)
+   only if the stream ends. The child sets `PR_SET_PDEATHSIG(SIGKILL)` so it
+   cannot outlive VoxNotch.
 2. VAD keeps an 8-frame (160 ms) pre-roll, requires 2 consecutive frames (40 ms)
    above an adaptive threshold (`max(3.2 × noise_floor, 120)`), ends after
    360 ms of silence or 15 s, trims to the last voiced frame + 80 ms, and
-   discards utterances with fewer than 6 voiced frames (120 ms).
-3. The utterance is wrapped in an in-memory WAV and sent **directly** as an
+   discards utterances with fewer than 6 voiced frames (120 ms). Each finished
+   utterance is pushed into `UtteranceQueue` (capacity 8; drops the oldest
+   with a `WARN` if full).
+3. A single task worker pops utterances FIFO and runs the agent one at a time.
+   Speech captured while a task is still running is queued and starts right
+   after that task finishes; the notch switches to `HEARING…` while the next
+   utterance is being captured, then `THINKING…`/`ACTING` for the task.
+4. The utterance is wrapped in an in-memory WAV and sent **directly** as an
    `input_audio` content part to the model, together with the tool schema and
-   `reasoning: {enabled: false}`, `temperature: 0`, `max_tokens: 420`.
-4. The model replies with tool calls. Independent calls (including the final
-   `done`) are requested in the same reply, so the common case is a single
-   gateway round trip. Tool calls execute in order; `done(reply)` ends the task
-   and displays `reply` in the overlay.
-5. While the model thinks, a background thread speculatively captures the
-   screen and runs OCR, hiding the ~0.8 s OCR cost for `look`/`click_text`
-   tasks.
+   `reasoning: {enabled: false}`, `temperature: 0`, `max_tokens: 420`. Requests
+   go through one persistent libcurl easy handle, reusing TCP/TLS connections
+   and DNS results across steps and tasks.
+5. Responses stream as SSE. `KiloClient` parses each chunk and dispatches a
+   tool call as soon as its arguments form a complete JSON object, so actions
+   execute while the rest of the reply is still streaming. Independent calls
+   (including the final `done`) are requested in the same reply, so the common
+   case is a single gateway round trip. `done(reply)` ends the task and
+   displays `reply` in the overlay.
+6. While the model thinks, a background thread speculatively captures the
+   screen and runs OCR on every model round, hiding the ~0.8 s OCR cost for
+   `look`/`click_text` tasks. It is joined before any non-`done` tool runs;
+   answer-only `done` replies display immediately and the prefetch joins in the
+   background before the next queued task starts.
 
 There is no separate STT call on the fast path. `--stt` exists only as an
 optional diagnostic.
@@ -185,6 +210,9 @@ typing, combinations and Escape on X11 and Qt/KDE apps.
 - The worker thread updates `UiModel` (mutex-protected); the GTK main loop
   polls at 40 Hz and updates labels/classes and the overlay rectangle used for
   OCR masking. The window never takes focus.
+- While a task runs, the always-on capture thread still switches the dot to
+  `HEARING…` when it detects speech for the next queued request; the task
+  worker then takes over the phase on the next `THINKING…`/`ACTING` step.
 
 ## 9. Configuration
 
@@ -274,13 +302,14 @@ without root:
 | --- | --- |
 | Free-tier rate limit (`PROMOTION_MODEL_LIMIT_REACHED`) | Fast, friendly overlay reply: "Kilo free limit reached. Set KILO_API_KEY or try again later." Logs the raw gateway error. |
 | Other gateway error | Shown in overlay as `Model error: <message>`; transient errors are retried once after 180 ms; dropped `reasoning` is retried automatically. |
-| `curl` failure / non-JSON | Captured stderr/exit status surfaced the same way. |
+| Transport failure / non-JSON | libcurl error or HTTP status/body detail surfaced the same way; malformed stream events reported as `malformed stream event`. |
 | `launch` failure | `gtk-launch` exit code checked; falls back to `execvp`; error returned to the model as tool result. |
 | `click_text` text absent | Returns OCR lines (up to ~900 chars) as the tool result so the model can retry with another label; nothing is clicked. |
 | OCR/capture failure | `look` returns empty/error text; the session continues. |
-| Microphone capture ends | Live loop restarts `parecord` after 200 ms. |
+| Microphone capture ends | Capture thread restarts `parecord` after 200 ms; queued utterances and the running task are unaffected. |
+| Utterance queue full (>8 pending) | Oldest pending utterance is dropped and `WARN utterance dropped (queue full or closing)` is logged; the running task is unaffected. |
 | Local `llama-server` fails to launch or exits | Startup error is logged; overlay shows "Local model failed to start. See llama-server.log."; one-shot modes exit after linger. |
-| VoxNotch stops or crashes | PID child is killed via `PR_SET_PDEATHSIG(SIGKILL)`; normal exit tries SIGTERM then SIGKILL after 1.5 s. |
+| VoxNotch stops or crashes | Child processes (`llama-server`, `parecord`) set `PR_SET_PDEATHSIG(SIGKILL)`; normal exit tries SIGTERM then SIGKILL after 1.5 s for the local model. Live capture/task threads are left running until `_exit` terminates the process immediately, closing uinput fds. |
 | Second live launch | Single-instance `flock` makes it log `ALREADY running` and exit 0 without touching the running listener or backend. |
 | Backend dialog cancelled | Installed launcher exits 0; nothing starts. |
 | Local backend unconfigured | Launcher shows an error dialog pointing at `local.env` and exits 1. |
@@ -384,14 +413,14 @@ added only once one of them passes the voice fixtures.
 
 | Test | Method | Observed result |
 | --- | --- | --- |
-| Unit selftest | `./build/vox-selftest` | `SELFTEST PASSED` — WAV layout, VAD two-utterance segmentation, noise rejection, short-blip rejection, OCR matching including filler words |
+| Unit selftest | `./build/vox-selftest` | `SELFTEST PASSED` — WAV layout, VAD two-utterance segmentation, noise rejection, short-blip rejection, OCR matching including filler words, utterance queue FIFO/drop-oldest/close |
 | VAD on fixture | `./build/vox-notch --vad tests/fixtures/open_calculator.wav` | `SEGMENT 1 start_ms=20 end_ms=1660 dur_ms=1400`, `SEGMENTS 1` |
 | Voice launch app | `--once tests/fixtures/open_calculator.wav`, espeak-ng audio via gateway | `launch(calculator)` + `done("Opened calculator.")` in one reply; KCalc process/window observed; overlay screenshot shows reply |
 | Voice typing | xlog2 X11 event logger focused, `--once tests/fixtures/type_hello.wav` | xlog2 log: `KEY keysym=h…d` spelling `hello world`; `type` + `done` batched; total 2.22 s |
 | Voice OCR click | GTK4 fixture window with `PRESS ME` button writing a marker file; `--once click_press_me.wav` | OCR matched `PRESS ME`, animated click at button, marker file written; total 3.55 s |
 | Multi-step text task | `--task "Open calculator and calculate 12 times 8."` | `launch` + `type("12*8")` + `done("96")` in one round trip; screenshot shows KCalc display 96; total 1.84 s |
 | Q&A overlay | `--task "What is 2 + 2?"` | `done("4")` in 0.98 s; screenshot shows notch with `4` |
-| Continuous live listening | `PULSE_SOURCE=kilo_test.monitor vox-notch`, two espeak fixtures played via `paplay -d kilo_test` | One process logged two separate VAD utterances: calculator launched + reply, then next utterance answered "4"; capture restarted and ready after each task |
+| Continuous live listening (queued mid-task) | `PULSE_SOURCE=kilo_test.monitor vox-notch`; espeak `open_calculator.wav` followed 100 ms later by `qa_math.wav`, both played while the first task was still running | One process, no capture restart: VAD ended the second utterance at +4709 ms while task 1 was still running (first `AGENT done` at +6581 ms); the queued task started at +6582 ms, 1 ms later, and replied "4" |
 | Cursor visibility | KWin capture with `include-cursor: true` after animated click | Cursor arrow visible inside the target X11 window at the clicked coordinates; xlog2 reports root 875,500 for logical 700,400 (×1.25 physical) |
 | Rate-limit handling | Exhaust anonymous free quota | Overlay shows concise limit message; raw error logged |
 | Focus isolation | Overlay shown during typing/click tests | Keyboard/click events land in the targeted window; overlay never takes focus |
@@ -440,6 +469,26 @@ Not yet verified/known limits:
 
 ## 16. Changelog
 
+- **2026-12-19 — continuous listening and streaming speed pass**
+  - Live capture moved to a dedicated thread feeding a bounded
+    `UtteranceQueue`; a task worker consumes utterances sequentially while
+    capture keeps running. Speech during a task is queued and executed
+    immediately after the current task (verified E2E: second utterance ended
+    mid-task at +4709 ms, queued task started 1 ms after the first task
+    finished at +6581 ms).
+  - Replaced per-request `curl` subprocesses with a reusable libcurl easy
+    handle in `HttpClient` (keeps HTTP/TLS connections and DNS cache warm);
+    `KILO_TIMEOUT_S` remains opt-in with the same extra 2 s slack.
+  - `KiloClient` consumes SSE streams and dispatches each tool call as soon as
+    its arguments form complete JSON; `Agent` executes tools inside the stream
+    callback, overlapping actions with the remaining model generation.
+  - Speculative OCR prefetch runs on every agent model round; non-`done` tools
+    join it before accessing the screen, while `done` replies display without
+    waiting for OCR. The screen cache is invalidated after actions.
+  - Live shutdown closes the utterance queue, stops the managed local server,
+    and exits via `_exit`; process teardown closes the uinput fds and the
+    `parecord` child sets `PR_SET_PDEATHSIG(SIGKILL)` so it cannot outlive
+    VoxNotch.
 - **2026-12-19 — v0.1**
   - Initial C++20 implementation: live VAD capture, Kilo audio+tools client,
     uinput pointer/keyboard with animated cursor, KWin screenshot + OCR with

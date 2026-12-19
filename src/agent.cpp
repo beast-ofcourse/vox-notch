@@ -242,44 +242,42 @@ void Agent::run_loop(const json& user_content, const char* mode) {
     json tools = tool_defs();
     std::string final_reply = "Done.";
 
-    // Speculatively OCR the screen while the model is thinking: screen-reading
-    // tasks then skip the ~0.8 s OCR step entirely.
-    std::thread prefetch([&] { screen_.index(ui_.overlay_rect(), true); });
+    std::thread prefetch;
+    bool prefetch_active = false;
+    auto join_prefetch = [&] {
+        if (!prefetch_active) return;
+        prefetch_active = false;
+        if (prefetch.joinable()) prefetch.join();
+    };
+    auto start_prefetch = [&] {
+        join_prefetch();
+        prefetch_active = true;
+        prefetch = std::thread([&] { screen_.index(ui_.overlay_rect(), true); });
+    };
 
     for (int step = 0; step < cfg_.max_steps; ++step) {
+        // Speculatively OCR the screen while the model is thinking: screen-reading
+        // tasks then skip the ~0.8 s OCR step entirely, on every round trip.
+        start_prefetch();
         ui_.set_phase(Phase::Thinking, step == 0 ? "understanding…" : "deciding…");
-        ChatResult r = kilo_.chat(messages, &tools, "auto", 420);
-        klog("CHAT mode=%s step=%d ms=%ld calls=%zu%s%s", mode, step, r.ms, r.tool_calls.size(),
-             r.error.empty() ? "" : " error=", r.error.c_str());
-        if (!r.error.empty()) {
-            std::string low = lower(r.error);
-            if (low.find("sign up for free") != std::string::npos ||
-                low.find("promotion_model_limit_reached") != std::string::npos ||
-                low.find("rate_limit") != std::string::npos) {
-                final_reply = "Kilo free limit reached. Set KILO_API_KEY or try again later.";
-            } else {
-                final_reply = "Model error: " + r.error;
-            }
-            break;
-        }
-        if (r.tool_calls.empty()) {
-            std::string c = trim(r.content);
-            if (cfg_.local_model) c = local_content_reply(std::move(c));
-            final_reply = c.empty() ? "Done." : c;
-            break;
-        }
-        json tcs = json::array();
-        for (const auto& tc : r.tool_calls) {
-            tcs.push_back({{"id", tc.id},
-                           {"type", "function"},
-                           {"function", {{"name", tc.name}, {"arguments", tc.args.empty() ? "{}" : tc.args}}}});
-        }
-        messages.push_back({{"role", "assistant"}, {"content", r.content}, {"tool_calls", tcs}});
-
-        if (prefetch.joinable()) prefetch.join();
+        json assistant_calls = json::array();
+        std::vector<json> tool_messages;
         bool done = false;
         std::string reply;
-        for (const auto& tc : r.tool_calls) {
+        // Execute each tool call as soon as its arguments finish streaming
+        // instead of waiting for the full reply.
+        ChatResult r = kilo_.chat(messages, &tools, "auto", 420, [&](const ToolCall& tc) {
+            assistant_calls.push_back({{"id", tc.id},
+                                       {"type", "function"},
+                                       {"function", {{"name", tc.name},
+                                                     {"arguments", tc.args.empty() ? "{}" : tc.args}}}});
+            if (done) {
+                tool_messages.push_back({{"role", "tool"},
+                                         {"tool_call_id", tc.id},
+                                         {"content", "error: task already finished"}});
+                return;
+            }
+            if (tc.name != "done") join_prefetch();
             json args = json::object();
             bool args_ok = true;
             if (!tc.args.empty()) {
@@ -293,23 +291,43 @@ void Agent::run_loop(const json& user_content, const char* mode) {
             double tt0 = now_ms();
             std::string result = args_ok ? execute_tool(tc.name, args, done, reply)
                                          : "error: tool arguments must be a JSON object";
-            screen_.invalidate();
+            if (tc.name != "done") screen_.invalidate();
             std::string shown = result.size() > 180 ? result.substr(0, 180) + "…" : result;
             klog("TOOL_RESULT %s ms=%.0f %s", tc.name.c_str(), now_ms() - tt0, shown.c_str());
-            messages.push_back({{"role", "tool"}, {"tool_call_id", tc.id}, {"content", result}});
-            if (done) {
-                final_reply = reply.empty() ? "Done." : reply;
-                break;
+            tool_messages.push_back({{"role", "tool"}, {"tool_call_id", tc.id}, {"content", result}});
+        });
+        klog("CHAT mode=%s step=%d ms=%ld calls=%zu%s%s", mode, step, r.ms, r.tool_calls.size(),
+             r.error.empty() ? "" : " error=", r.error.c_str());
+        if (!r.error.empty()) {
+            std::string low = lower(r.error);
+            if (low.find("sign up for free") != std::string::npos ||
+                low.find("promotion_model_limit_reached") != std::string::npos ||
+                low.find("rate_limit") != std::string::npos) {
+                final_reply = "Kilo free limit reached. Set KILO_API_KEY or try again later.";
+            } else {
+                final_reply = "Model error: " + r.error;
             }
+            break;
         }
-        if (done) break;
+        if (assistant_calls.empty()) {
+            std::string c = trim(r.content);
+            if (cfg_.local_model) c = local_content_reply(std::move(c));
+            final_reply = c.empty() ? "Done." : c;
+            break;
+        }
+        messages.push_back({{"role", "assistant"}, {"content", r.content}, {"tool_calls", assistant_calls}});
+        for (auto& tm : tool_messages) messages.push_back(std::move(tm));
+        if (done) {
+            final_reply = reply.empty() ? "Done." : reply;
+            break;
+        }
         if (step + 1 >= cfg_.max_steps) final_reply = "Stopped after " + std::to_string(cfg_.max_steps) + " steps.";
     }
 
-    if (prefetch.joinable()) prefetch.join();
     ui_.set_reply(final_reply);
     ui_.set_phase(Phase::Listening, "");
     klog("REPLY %s", final_reply.c_str());
+    join_prefetch();
     klog("AGENT done mode=%s total_ms=%.0f", mode, now_ms() - t0);
 }
 

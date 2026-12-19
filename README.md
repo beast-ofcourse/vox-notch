@@ -2,12 +2,18 @@
 
 **Voice-driven computer use for KDE Plasma 6 on Wayland — minimal, fast, C++20.**
 
-VoxNotch listens continuously, sends each spoken request directly to an
-audio-capable model, performs real mouse and keyboard actions, and shows the
-reply in a top-center notch overlay.
+VoxNotch listens continuously — even while it is still carrying out a task —
+sends each spoken request directly to an audio-capable model, performs real
+mouse and keyboard actions, and shows the reply in a top-center notch overlay.
+Anything spoken mid-task is queued and runs right after the current task.
 
 - **Fast:** ~1.6–2.3 s from end of speech to a completed action for common
-  tasks; simple tasks finish in a single model round trip.
+  tasks; simple tasks finish in a single model round trip. One persistent
+  HTTP connection, SSE tool-call streaming (actions start as soon as their
+  JSON arguments arrive), and speculative OCR on every model round keep the
+  path tight.
+- **Always listening:** capture never stops for a task; speech heard while a
+  task runs is queued and executed next, with no restart gap.
 - **Direct audio:** the utterance WAV goes straight to the model with the tool
   schema — no separate speech-to-text call.
 - **Visible:** the cursor animates across the screen before every click; typing
@@ -23,7 +29,7 @@ reply in a top-center notch overlay.
 - C++20 compiler, CMake ≥ 3.16, `pkg-config`
 - `gtk4` development files and the `gtk4-layer-shell` runtime library
 - `gio-2.0` development files
-- `curl`, `ffmpeg`, `tesseract`, `parecord`, `paplay`, `gtk-launch`,
+- `libcurl` runtime, `ffmpeg`, `tesseract`, `parecord`, `paplay`, `gtk-launch`,
   `xdg-open`, `wl-copy`, `kdialog`
 - `/dev/uinput` writable by the user (granted by `systemd-logind` on an active
   local seat)
@@ -132,15 +138,19 @@ Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
 
 ## How it works
 
-- **Ears:** `parecord` streams 16 kHz mono PCM in 20 ms frames; an energy VAD
-  with adaptive noise floor segments utterances.
+- **Ears:** `parecord` streams 16 kHz mono PCM in 20 ms frames to a dedicated
+  capture thread; an energy VAD with adaptive noise floor segments utterances
+  and pushes them into a small FIFO while a worker thread runs tasks one by
+  one. Speech during a task is kept and runs immediately after the current one.
 - **Brain:** the WAV is sent as `input_audio` with the tool schema and
-  `reasoning: {enabled: false}`. Actions and the final `done(reply)` are
-  batched into one reply.
+  `reasoning: {enabled: false}` over one reusable HTTP connection. Responses
+  stream as SSE; each tool call executes as soon as its arguments complete, so
+  actions overlap the rest of the model reply. Actions and the final
+  `done(reply)` are normally batched into one reply.
 - **Hands:** a virtual pointer and keyboard on `/dev/uinput`; clicks animate
   the cursor smoothly to target coordinates.
 - **Eyes:** KWin ScreenShot2 returns raw RGBA in ~20 ms; OCR runs via `ffmpeg`
-  and `tesseract --psm 6`, prefetched while the model thinks.
+  and `tesseract --psm 6`, prefetched while the model thinks on every round.
 - **Face:** a GTK4 + `gtk4-layer-shell` overlay pill on the top-center overlay
   layer that never takes keyboard focus and is masked out of OCR.
 
@@ -151,8 +161,10 @@ Logs go to stderr with millisecond timestamps (`+ 1527ms TOOL launch ...`).
 ./tests/e2e.sh
 ```
 
-`tests/e2e.sh` runs local checks by default. Full desktop and gateway E2E tests
-open KCalc, create a fixture window, and send real input:
+`tests/e2e.sh` runs local checks by default. The full desktop and gateway E2E
+tests open KCalc, create a fixture window, send real input, and play a second
+request while the first task is still running to verify continuous listening
+and queued execution:
 
 ```bash
 KILO_E2E=1 ./tests/e2e.sh

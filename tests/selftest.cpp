@@ -7,6 +7,7 @@
 
 #include "audio.hpp"
 #include "screen.hpp"
+#include "utterance_queue.hpp"
 
 static int failures = 0;
 #define CHECK(cond)                                                           \
@@ -143,6 +144,23 @@ int main() {
         CHECK(m5.found && m5.text == "Build auto");
         TextMatch m6 = Screen::find_text(idx, "button Deploy");
         CHECK(m6.found && m6.text == "Deploy");
+    }
+
+    // 6. Utterance queue preserves order, drops the oldest item when full, and
+    //    unblocks a waiting consumer when closed.
+    {
+        UtteranceQueue q(2);
+        std::vector<int16_t> out;
+        CHECK(q.push({1, 2}));
+        CHECK(q.push({3, 4}));
+        CHECK(!q.push({5, 6}));
+        CHECK(q.pop(out));
+        CHECK((out == std::vector<int16_t>{3, 4}));
+        CHECK(q.pop(out));
+        CHECK((out == std::vector<int16_t>{5, 6}));
+        q.close();
+        CHECK(!q.push({7, 8}));
+        CHECK(!q.pop(out));
     }
 
     printf(failures ? "SELFTEST FAILED (%d)\n" : "SELFTEST PASSED\n", failures);
