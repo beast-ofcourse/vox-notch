@@ -10,6 +10,7 @@
 #include "input.hpp"
 #include "needle_plan.hpp"
 #include "screen.hpp"
+#include "session_log.hpp"
 #include "ui.hpp"
 
 class NeedleEngine {
@@ -42,8 +43,9 @@ private:
 
 class NeedleAgent {
 public:
-    NeedleAgent(const NeedleConfig& cfg, Input& input, Screen& screen, UiModel& ui)
-        : cfg_(cfg), input_(input), screen_(screen), ui_(ui) {}
+    NeedleAgent(const NeedleConfig& cfg, Input& input, Screen& screen, UiModel& ui,
+                SessionLog& session)
+        : cfg_(cfg), input_(input), screen_(screen), ui_(ui), session_(session) {}
     ~NeedleAgent();
     NeedleAgent(const NeedleAgent&) = delete;
     NeedleAgent& operator=(const NeedleAgent&) = delete;
@@ -70,6 +72,7 @@ private:
     Input& input_;
     Screen& screen_;
     UiModel& ui_;
+    SessionLog& session_;
     std::mutex pf_mu_;
     std::thread pf_thread_;
     bool pf_done_ = true;

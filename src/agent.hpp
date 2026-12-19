@@ -9,12 +9,14 @@
 #include "input.hpp"
 #include "kilo.hpp"
 #include "screen.hpp"
+#include "session_log.hpp"
 #include "ui.hpp"
 
 class Agent {
 public:
-    Agent(const Config& cfg, KiloClient& kilo, Input& input, Screen& screen, UiModel& ui)
-        : cfg_(cfg), kilo_(kilo), input_(input), screen_(screen), ui_(ui) {}
+    Agent(const Config& cfg, KiloClient& kilo, Input& input, Screen& screen, UiModel& ui,
+          SessionLog& session)
+        : cfg_(cfg), kilo_(kilo), input_(input), screen_(screen), ui_(ui), session_(session) {}
     ~Agent();
     Agent(const Agent&) = delete;
     Agent& operator=(const Agent&) = delete;
@@ -39,6 +41,7 @@ private:
     Input& input_;
     Screen& screen_;
     UiModel& ui_;
+    SessionLog& session_;
     std::mutex pf_mu_;
     std::thread pf_thread_;
     bool pf_done_ = true;

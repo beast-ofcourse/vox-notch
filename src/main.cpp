@@ -19,6 +19,7 @@
 #include "local_llm.hpp"
 #include "overlay.hpp"
 #include "screen.hpp"
+#include "session_log.hpp"
 #include "ui.hpp"
 #include "utterance_queue.hpp"
 #include "util.hpp"
@@ -266,6 +267,18 @@ int main(int argc, char** argv) {
     }
 
     Config cfg = Config::from_env();
+    const bool use_needle = cfg.backend == "needle";
+    std::string backend_name = use_needle ? "needle" : (cfg.local_model ? "local" : "kilo");
+    SessionLog session;
+    {
+        std::string serr;
+        if (!session.open(backend_name, use_needle ? "needle3+whistle" : cfg.model, &serr)) {
+            klog("WARN session log: %s", serr.c_str());
+        } else {
+            klog("SESSION log=%s backend=%s", session.path().c_str(), backend_name.c_str());
+            session.event("run", {{"mode", mode}, {"realtime", realtime}});
+        }
+    }
     if (mode == "needle-plan" || mode == "needle-stt" || mode == "needle-bench") {
 #ifdef VOX_HAVE_NEEDLE
         if (mode == "needle-plan") return run_needle_plan_cli(cfg.needle, operand);
@@ -276,7 +289,6 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     }
-    const bool use_needle = cfg.backend == "needle";
 #ifndef VOX_HAVE_NEEDLE
     if (use_needle) {
         fprintf(stderr, "needle: backend is not compiled in; run scripts/fetch-cactus.sh and rebuild\n");
@@ -340,10 +352,11 @@ int main(int argc, char** argv) {
 
     klog("START mode=%s backend=%s model=%s screen=%dx%d", mode.c_str(),
          use_needle ? "needle" : "kilo-local", cfg.model.c_str(), screen.width(), screen.height());
-    Agent agent(cfg, kilo, input, screen, ui);
+    Agent agent(cfg, kilo, input, screen, ui, session);
 #ifdef VOX_HAVE_NEEDLE
     std::unique_ptr<NeedleAgent> needle;
-    if (use_needle) needle = std::make_unique<NeedleAgent>(cfg.needle, input, screen, ui);
+    if (use_needle)
+        needle = std::make_unique<NeedleAgent>(cfg.needle, input, screen, ui, session);
 #endif
 
     auto quit_after_linger = [&] {
@@ -498,6 +511,7 @@ int main(int argc, char** argv) {
     queue.close();
     if (mode == "live") {
         local_llm.stop();
+        session.close();
         klog("EXIT");
         // Detached live threads may still be blocked in capture or network I/O;
         // process teardown closes the uinput devices and kills parecord.
@@ -506,6 +520,7 @@ int main(int argc, char** argv) {
     if (worker.joinable()) worker.join();
     local_llm.stop();
     input.shutdown();
+    session.close();
     klog("EXIT");
     return 0;
 }

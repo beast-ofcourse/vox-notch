@@ -19,6 +19,8 @@ endif()
 
 project(vox_notch LANGUAGES CXX)
 
+add_compile_definitions(VOX_SESSION_DIR_DEFAULT="${CMAKE_SOURCE_DIR}/sessions")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -53,6 +55,7 @@ add_executable(vox-notch
   src/screen.cpp
   src/agent.cpp
   src/launcher.cpp
+  src/session_log.cpp
   src/overlay.cpp)
 
 target_include_directories(vox-notch PRIVATE src third_party)
@@ -89,6 +92,7 @@ if(VOX_NEEDLE_ARTIFACTS)
     src/input.cpp
     src/screen.cpp
     src/launcher.cpp
+    src/session_log.cpp
     src/audio.cpp)
   target_include_directories(vox-needle-matrix PRIVATE src third_party)
   target_link_libraries(vox-needle-matrix PRIVATE PkgConfig::GIO Threads::Threads)
@@ -105,7 +109,8 @@ if(NOT CURL_RUNTIME_LIB)
 endif()
 target_link_libraries(vox-notch PRIVATE ${GTK4_LAYER_SHELL_LIB} ${CURL_RUNTIME_LIB})
 
-add_executable(vox-selftest tests/selftest.cpp src/audio.cpp src/input.cpp src/screen.cpp)
+add_executable(vox-selftest tests/selftest.cpp src/audio.cpp src/input.cpp src/screen.cpp
+  src/session_log.cpp)
 target_include_directories(vox-selftest PRIVATE src third_party)
 target_link_libraries(vox-selftest PRIVATE PkgConfig::GIO Threads::Threads)
 

@@ -293,6 +293,11 @@ std::string Agent::screen_snapshot() {
     if (!had_prefetch) ui_.clear_annotations();
     klog("SCREEN snapshot lines=%zu w=%d h=%d ocr_ms=%ld%s", idx.lines.size(), idx.w, idx.h, idx.ms,
          had_prefetch ? " prefetched_during_speech" : "");
+    session_.event("screen", {{"lines", idx.lines.size()},
+                              {"w", idx.w},
+                              {"h", idx.h},
+                              {"ocr_ms", idx.ms},
+                              {"prefetched", had_prefetch}});
     return screen_text(idx);
 }
 
@@ -307,10 +312,13 @@ std::string Agent::screen_text(const ScreenIndex& idx) {
 }
 
 void Agent::run_audio(const std::vector<int16_t>& pcm) {
-    klog("AGENT start mode=audio audio_ms=%.0f", pcm.size() * 1000.0 / kSampleRate);
+    double audio_ms = pcm.size() * 1000.0 / kSampleRate;
+    klog("AGENT start mode=audio audio_ms=%.0f", audio_ms);
+    session_.event("utterance", {{"mode", "audio"}, {"audio_ms", audio_ms}});
     std::string wav = make_wav(pcm);
     std::string stt_err;
     auto [text, stt_ms] = kilo_.transcribe_wav(wav, stt_err);
+    session_.event("stt", {{"ms", stt_ms}, {"text", text}, {"error", stt_err}});
     if (!text.empty()) {
         // The text path is the one the eval verifies; feeding it a transcript
         // keeps voice behaviour identical to text tasks.
@@ -330,6 +338,7 @@ void Agent::run_audio(const std::vector<int16_t>& pcm) {
 
 void Agent::run_text(const std::string& task) {
     klog("AGENT start mode=text");
+    session_.event("task", {{"mode", "text"}, {"text", task}});
     std::string screen = screen_snapshot();
     run_loop("Task: " + task + "\n\n" + screen, "text");
 }
@@ -398,12 +407,29 @@ void Agent::run_loop(const json& user_content, const char* mode) {
                 tc.name != "note") {
                 screen_.invalidate();
             }
+            double tool_ms = now_ms() - tt0;
             std::string shown = result.size() > 180 ? result.substr(0, 180) + "…" : result;
-            klog("TOOL_RESULT %s ms=%.0f %s", tc.name.c_str(), now_ms() - tt0, shown.c_str());
+            klog("TOOL_RESULT %s ms=%.0f %s", tc.name.c_str(), tool_ms, shown.c_str());
+            session_.event("tool", {{"mode", mode},
+                                    {"step", step},
+                                    {"name", tc.name},
+                                    {"args", args_ok ? args : json(tc.args)},
+                                    {"args_ok", args_ok},
+                                    {"ms", tool_ms},
+                                    {"result", result}});
             tool_messages.push_back({{"role", "tool"}, {"tool_call_id", tc.id}, {"content", result}});
         });
         klog("CHAT mode=%s step=%d ms=%ld calls=%zu%s%s", mode, step, r.ms, r.tool_calls.size(),
              r.error.empty() ? "" : " error=", r.error.c_str());
+        json logged_calls = json::array();
+        for (const auto& tc : r.tool_calls)
+            logged_calls.push_back({{"name", tc.name}, {"args", tc.args}});
+        session_.event("model", {{"mode", mode},
+                                 {"step", step},
+                                 {"ms", r.ms},
+                                 {"error", r.error},
+                                 {"content", r.content},
+                                 {"tool_calls", std::move(logged_calls)}});
         if (!r.error.empty()) {
             std::string low = lower(r.error);
             if (low.find("sign up for free") != std::string::npos ||
@@ -434,7 +460,9 @@ void Agent::run_loop(const json& user_content, const char* mode) {
     ui_.set_phase(Phase::Listening, "");
     klog("REPLY %s", final_reply.c_str());
     join_prefetch();
-    klog("AGENT done mode=%s total_ms=%.0f", mode, now_ms() - t0);
+    double total_ms = now_ms() - t0;
+    klog("AGENT done mode=%s total_ms=%.0f", mode, total_ms);
+    session_.event("reply", {{"mode", mode}, {"text", final_reply}, {"total_ms", total_ms}});
     {
         std::lock_guard<std::mutex> lk(pf_mu_);
         task_active_ = false;

@@ -2,11 +2,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "audio.hpp"
 #include "screen.hpp"
+#include "session_log.hpp"
 #include "utterance_queue.hpp"
 
 static int failures = 0;
@@ -180,7 +184,33 @@ int main() {
         CHECK(m6.found && m6.text == "Deploy");
     }
 
-    // 8. Utterance queue preserves order, drops the oldest item when full, and
+    // 8. Session log writes parseable JSONL and flushes every event.
+    {
+        std::string dir = "/tmp/vox-session-test-" + std::to_string(getpid());
+        setenv("VOX_SESSION_DIR", dir.c_str(), 1);
+        SessionLog log;
+        std::string err;
+        CHECK(log.open("test", "unit-model", &err));
+        log.event("alpha", {{"n", 1}});
+        log.event("beta", {{"text", "hello"}});
+        std::string path = log.path();
+        log.close();
+        std::ifstream f(path);
+        std::string line;
+        int lines = 0;
+        bool parsed = true;
+        while (std::getline(f, line)) {
+            nlohmann::json j = nlohmann::json::parse(line, nullptr, false);
+            if (j.is_discarded() || !j.contains("kind") || !j.contains("seq")) parsed = false;
+            ++lines;
+        }
+        CHECK(lines == 4);
+        CHECK(parsed);
+        std::filesystem::remove_all(dir);
+        unsetenv("VOX_SESSION_DIR");
+    }
+
+    // 9. Utterance queue preserves order, drops the oldest item when full, and
     //    unblocks a waiting consumer when closed.
     {
         UtteranceQueue q(2);

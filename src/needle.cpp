@@ -255,7 +255,9 @@ void NeedleAgent::finish(const std::string& reply, const char* mode, double t0) 
     ui_.set_reply(reply);
     ui_.set_phase(Phase::Listening, "");
     klog("REPLY %s", reply.c_str());
-    klog("AGENT done mode=%s total_ms=%.0f", mode, now_ms() - t0);
+    double total_ms = now_ms() - t0;
+    klog("AGENT done mode=%s total_ms=%.0f", mode, total_ms);
+    session_.event("reply", {{"mode", mode}, {"text", reply}, {"total_ms", total_ms}});
     {
         std::lock_guard<std::mutex> lk(pf_mu_);
         task_active_ = false;
@@ -264,12 +266,15 @@ void NeedleAgent::finish(const std::string& reply, const char* mode, double t0) 
 
 void NeedleAgent::refuse(const std::string& reason, const std::string& reply, const char* mode, double t0) {
     klog("NEEDLE refuse reason=%s", reason.c_str());
+    session_.event("refusal", {{"reason", reason}, {"reply", reply}});
     finish(reply, mode, t0);
 }
 
 void NeedleAgent::run_audio(const std::vector<int16_t>& pcm) {
     double t0 = now_ms();
-    klog("AGENT start mode=audio audio_ms=%.0f", pcm.size() * 1000.0 / kSampleRate);
+    double audio_ms = pcm.size() * 1000.0 / kSampleRate;
+    klog("AGENT start mode=audio audio_ms=%.0f", audio_ms);
+    session_.event("utterance", {{"mode", "audio"}, {"audio_ms", audio_ms}});
     ui_.set_phase(Phase::Thinking, "understanding…");
 
     NeedleEngine::Reply stt = engine_.transcribe(pcm);
@@ -278,6 +283,7 @@ void NeedleAgent::run_audio(const std::vector<int16_t>& pcm) {
     if (cfg_.debug && stt.ok) klog("NEEDLE raw stt %s", stt.raw.c_str());
     klog("NEEDLE stt ms=%.0f chars=%zu%s%s", stt.ms, transcript.size(), stt.ok ? "" : " error=",
          stt.ok ? "" : stt.error.c_str());
+    session_.event("stt", {{"ms", stt.ms}, {"text", transcript}, {"ok", stt.ok}, {"error", stt.error}});
 
     const ScreenIndex& idx = acquire_screen();
     if (!stt.ok) {
@@ -295,6 +301,7 @@ void NeedleAgent::run_audio(const std::vector<int16_t>& pcm) {
 void NeedleAgent::run_text(const std::string& task) {
     double t0 = now_ms();
     klog("AGENT start mode=text");
+    session_.event("task", {{"mode", "text"}, {"text", task}});
     const ScreenIndex& idx = acquire_screen();
     run_plan(task, idx, "text", t0);
 }
@@ -546,8 +553,13 @@ bool NeedleAgent::execute_calls(const std::vector<ResolvedCall>& calls, std::str
             result = c.tool_result;
             confirmations.push_back(c.confirm);
         }
+        double tool_ms = now_ms() - t0;
         std::string shown = result.size() > 180 ? result.substr(0, 180) + "…" : result;
-        klog("TOOL_RESULT %s ms=%.0f %s", c.name.c_str(), now_ms() - t0, shown.c_str());
+        klog("TOOL_RESULT %s ms=%.0f %s", c.name.c_str(), tool_ms, shown.c_str());
+        session_.event("tool", {{"name", c.name},
+                                {"args", c.args},
+                                {"ms", tool_ms},
+                                {"result", result}});
     }
     reply = compose_confirmations(confirmations);
     return true;
@@ -556,6 +568,7 @@ bool NeedleAgent::execute_calls(const std::vector<ResolvedCall>& calls, std::str
 void NeedleAgent::run_plan(const std::string& transcript, const ScreenIndex& idx, const char* mode, double t0) {
     std::string normalized = normalize_needle_transcript(transcript);
     klog("NEEDLE transcript text=%s", normalized.c_str());
+    session_.event("normalized", {{"text", normalized}});
     if (normalized.empty()) {
         refuse("empty_text", "Didn't catch that.", mode, t0);
         return;
@@ -564,6 +577,7 @@ void NeedleAgent::run_plan(const std::string& transcript, const ScreenIndex& idx
     NeedleEngine::Reply plan = engine_.complete(normalized);
     if (!plan.ok) {
         klog("NEEDLE plan ms=%.0f error=%s", plan.ms, plan.error.c_str());
+        session_.event("plan_error", {{"ms", plan.ms}, {"error", plan.error}});
         refuse("error", "Needle error.", mode, t0);
         return;
     }
@@ -571,6 +585,16 @@ void NeedleAgent::run_plan(const std::string& transcript, const ScreenIndex& idx
     NeedleDecision decision = decide_needle_plan(normalized, plan.data, cfg_.conf);
     klog("NEEDLE plan ms=%.0f conf=%.4f calls=%zu%s", plan.ms, decision.confidence, decision.calls.size(),
          decision.triggered ? " triggered" : "");
+    json logged_calls = json::array();
+    for (const auto& call : decision.calls)
+        logged_calls.push_back({{"name", call.name}, {"arguments", call.arguments}});
+    session_.event("plan", {{"ms", plan.ms},
+                            {"confidence", decision.confidence},
+                            {"triggered", decision.triggered},
+                            {"transcript", normalized},
+                            {"calls", std::move(logged_calls)},
+                            {"refusal_reason", decision.refusal_reason},
+                            {"raw", plan.data}});
     if (!decision.refusal_reason.empty()) {
         refuse(decision.refusal_reason, decision.refusal_reply, mode, t0);
         return;
@@ -578,7 +602,12 @@ void NeedleAgent::run_plan(const std::string& transcript, const ScreenIndex& idx
 
     double resolve_t0 = now_ms();
     ResolveResult resolved = resolve_calls(decision.calls, normalized, idx);
-    klog("NEEDLE resolve ms=%.0f ok=%d", now_ms() - resolve_t0, resolved.ok ? 1 : 0);
+    double resolve_ms = now_ms() - resolve_t0;
+    klog("NEEDLE resolve ms=%.0f ok=%d", resolve_ms, resolved.ok ? 1 : 0);
+    session_.event("resolve", {{"ms", resolve_ms},
+                               {"ok", resolved.ok},
+                               {"reply", resolved.reply},
+                               {"detail", resolved.log}});
     if (!resolved.ok) {
         klog("NEEDLE resolve error=%s", resolved.log.c_str());
         refuse("unresolved", resolved.reply, mode, t0);
@@ -588,8 +617,9 @@ void NeedleAgent::run_plan(const std::string& transcript, const ScreenIndex& idx
     double exec_t0 = now_ms();
     std::string reply;
     bool ok = execute_calls(resolved.calls, reply);
-    klog("NEEDLE exec ms=%.0f calls=%zu", now_ms() - exec_t0, resolved.calls.size());
-    (void)ok;
+    double exec_ms = now_ms() - exec_t0;
+    klog("NEEDLE exec ms=%.0f calls=%zu", exec_ms, resolved.calls.size());
+    session_.event("exec", {{"ms", exec_ms}, {"calls", resolved.calls.size()}, {"ok", ok}});
     finish(reply, mode, t0);
 }
 

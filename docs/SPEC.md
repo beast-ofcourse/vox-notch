@@ -88,6 +88,7 @@ center of the screen.
 | `src/screen.{hpp,cpp}` | KWin ScreenShot2 over GDBus, PNG for OCR, tesseract TSV parser, text matcher |
 | `src/agent.{hpp,cpp}` | System prompt, tool schema, tool execution, agent loop |
 | `src/launcher.{hpp,cpp}` | Shared app/URL launch helper used by Kilo/Local and Needle |
+| `src/session_log.{hpp,cpp}` | Append-only JSONL session recorder (transcripts, plans, tools, timings) |
 | `src/overlay.{hpp,cpp}` | GTK4 + layer-shell notch window, CSS, UI update tick |
 | `src/ui.hpp` | Thread-safe UI model shared between worker and GTK main loop |
 | `src/needle_plan.{hpp,cpp}` | Needle 5-tool schema, triggers, transcript normalization, decision policy |
@@ -98,6 +99,7 @@ center of the screen.
 | `tests/needle_plan.cpp` | Pure Needle logic/unit tests |
 | `tests/needle_matrix.cpp` | Real-engine 30-case planner matrix gate |
 | `tests/eval_report.py` | Accuracy, latency and stability summary for eval runs |
+| `scripts/analyze-sessions.py` | Aggregates JSONL sessions into latency/tool/refusal findings |
 | `docs/SPEC-NEEDLE.md` | Needle backend specification and measurements |
 
 ## 4. Fast path
@@ -262,11 +264,13 @@ typing, combinations and Escape on X11 and Qt/KDE apps.
 ## 9. Configuration
 
 The installed launcher asks for the backend when started without arguments:
-`1. Kilo (cloud, fast)` or `2. Local (on-device)` (`kdialog --menu`). It
-sources shared `env`, then the selected profile: `kilo.env` (gateway URL and
-model; local `VOX_LLAMA_*` variables are unset so no server starts) or
-`local.env` (local server/model paths plus the local endpoint/model). Cancel
-exits 0 without starting VoxNotch. `VOX_BACKEND=kilo|local` skips the dialog;
+`1. Kilo (cloud, fast)`, `2. Local (on-device)`, or `3. Needle (on-device,
+extreme speed)` (`kdialog --menu`; Needle is specified in
+`docs/SPEC-NEEDLE.md`). It sources shared `env`, then the selected profile:
+`kilo.env` (gateway URL and model; local `VOX_LLAMA_*` variables are unset so
+no server starts), `local.env` (local server/model paths plus the local
+endpoint/model), or `needle.env` (optional Needle settings). Cancel exits 0
+without starting VoxNotch. `VOX_BACKEND=kilo|local|needle` skips the dialog;
 passing CLI options also skips it and uses only shared `env` unless
 `VOX_BACKEND` is set. Login autostart launches with `VOX_BACKEND=kilo`, so it
 never prompts.
@@ -288,7 +292,8 @@ never prompts.
 | `VOX_LLAMA_PORT` | `8080` | Local server port and health-check port |
 | `VOX_LLAMA_LOG` | `$XDG_STATE_HOME/vox-notch/llama-server.log` | Local server log |
 | `VOX_WARMUP` | `1` | Prefill the static prompt prefix into the local model's KV cache at startup (`0` disables) |
-| `VOX_BACKEND` | unset (launcher asks) | Installed launcher: `kilo` or `local` skips the dialog (autostart uses `kilo`) |
+| `VOX_BACKEND` | unset (launcher asks) | Installed launcher: `kilo`, `local`, or `needle` skips the dialog (autostart uses `kilo`) |
+| `VOX_SESSION_DIR` | `<repo>/sessions` | JSONL session log directory; falls back to `$XDG_STATE_HOME/vox-notch/sessions` |
 
 ### Managed local llama.cpp server
 
@@ -310,7 +315,7 @@ for the app to exit before notifying, so the local server is gone as well.
 
 | Command | Purpose |
 | --- | --- |
-| `vox-notch` (installed launcher) | Asks Kilo or Local, then continuous listening; `VOX_BACKEND=kilo\|local` skips the dialog |
+| `vox-notch` (installed launcher) | Asks Kilo, Local, or Needle, then continuous listening; `VOX_BACKEND=kilo\|local\|needle` skips the dialog |
 | `vox-notch --task "text"` | Text task, one-shot |
 | `vox-notch --once file.wav` | One utterance WAV → VAD → agent |
 | `vox-notch --once file.wav --realtime` | Same, replaying the WAV at real time to measure voice latency |
@@ -332,8 +337,8 @@ without root:
   rotating at 1 MiB) and `~/.local/bin/vox-notch-stop` (`pkill -x vox-notch` +
   desktop notification).
 - config profiles: `env` (shared options), `kilo.env` (gateway URL/model),
-  `local.env` (local server/model paths); created on install if missing and
-  never overwritten by reinstall.
+  `local.env` (local server/model paths), `needle.env` (optional Needle
+  settings); created on install if missing and never overwritten by reinstall.
 - app launcher entries `vox-notch.desktop` (VoxNotch) and
   `vox-notch-stop.desktop` (Stop VoxNotch), icon
   `vox-notch.svg`. Login autostart (`~/.config/autostart/vox-notch.desktop`)
@@ -342,6 +347,12 @@ without root:
 - one live listener per user via a non-blocking `flock` on
   `$XDG_RUNTIME_DIR/vox-notch-<uid>.lock`; a second live launch logs
   `ALREADY running` and exits 0. One-shot CLI modes do not take the lock.
+- session JSONL under `sessions/` in the source tree (gitignored) or
+  `VOX_SESSION_DIR`; each event is flushed immediately. Records contain the
+  backend/model, task or transcript, normalized transcript, STT/planner/tool
+  timings, confidence, tool arguments/results, refusals, and replies. They do
+  not contain audio, screenshots, API keys, or the full screen OCR text.
+  `scripts/analyze-sessions.py` aggregates them into harness findings.
 
 ## 10. Failure handling
 
@@ -372,6 +383,9 @@ without root:
 - Only the microphone utterance is uploaded to the gateway. Screenshots stay
   local; no image is sent.
 - Rate-limit/error strings are trimmed before display.
+- Session logs are local files and gitignored by default. They contain what
+  you said and which tools ran, but not audio, screenshots, or credentials;
+  delete them like any other local log when they are no longer useful.
 - The virtual devices exist only while the process runs; execution stops on
   process exit.
 
@@ -642,6 +656,15 @@ work.
 
 ## 17. Changelog
 
+- **2026-12-19 — JSONL session records and analysis**
+  - Every run appends to `sessions/` (gitignored) or `VOX_SESSION_DIR`:
+    backend/model, utterances and transcripts, normalized Needle text,
+    STT/plan/resolve/exec/tool timings, confidence, tool calls/results,
+    refusals, replies, and totals. No audio, screenshots, or OCR text.
+  - `scripts/analyze-sessions.py` aggregates sessions and reports latency,
+    tool failures, unresolved targets, and refusal signals for harness
+    improvements; `--json-out` writes the full report.
+  - Selftest verifies the JSONL format and immediate flush.
 - **2026-12-19 — VAD endpointing for background voices and noise**
   - The energy VAD now tracks the user's recent speech level. Audio that is
     speech-like but below 25% of that level no longer holds the utterance

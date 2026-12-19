@@ -100,6 +100,11 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
   `llama-server` with the optimized settings and stopping VoxNotch (or a
   crash) kills the server. Login autostart uses Kilo without a dialog.
 - Logs: `~/.local/state/vox-notch/vox-notch.log`.
+- Session records: every run writes JSONL (task/transcript, STT and planner
+  timings, confidence, tool calls/results, refusals, replies) under
+  `sessions/` in this repo. That directory is gitignored. Review them with
+  `python3 scripts/analyze-sessions.py --json-out sessions/report.json`.
+  Set `VOX_SESSION_DIR` to record elsewhere.
 - If the notch never reacts, make sure the correct input device is the default
   in KDE System Settings → Sound.
 
@@ -163,6 +168,7 @@ VOX_BACKEND=needle vox-notch --task "Click ALPHA"
 | `VOX_LLAMA_LOG` | `~/.local/state/vox-notch/llama-server.log` | Local server log |
 | `VOX_WARMUP` | `1` | Prefill the static prompt prefix into the local KV cache at startup (`0` disables) |
 | `VOX_BACKEND` | ask in dialog | Install launcher only: `kilo`, `local`, or `needle` skips the dialog (autostart uses `kilo`) |
+| `VOX_SESSION_DIR` | `<repo>/sessions` | JSONL session log directory (falls back to `$XDG_STATE_HOME/vox-notch/sessions`) |
 | `VOX_NEEDLE_DIR` | `$XDG_DATA_HOME/vox-notch/models` | Directory containing `needle3.cact` and `whistle.cact` |
 | `VOX_NEEDLE_CONF` | `0.5` | Minimum confidence for non-triggered Needle calls |
 | `VOX_NEEDLE_THREADS` | `4` | Cactus CPU threads |

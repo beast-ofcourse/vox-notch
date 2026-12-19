@@ -2,3 +2,4 @@ build/
 third_party/cactus/linux-x86_64/
 third_party/cactus/libcxx/
 third_party/cactus/.rpm-cache/
+sessions/
