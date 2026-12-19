@@ -19,6 +19,8 @@ public:
     Agent(const Agent&) = delete;
     Agent& operator=(const Agent&) = delete;
 
+    // Primes the local model's KV cache with the static prompt prefix.
+    void warmup();
     // Starts a background OCR snapshot while the user is still speaking.
     void prefetch_on_speech();
     void run_audio(const std::vector<int16_t>& pcm);
@@ -26,6 +28,7 @@ public:
 
 private:
     std::string screen_snapshot();
+    std::string screen_text(const ScreenIndex& idx);
     void run_loop(const json& user_content, const char* mode);
     std::string system_prompt();
     std::string execute_tool(const std::string& name, const json& args, bool& done, std::string& reply);

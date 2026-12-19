@@ -153,17 +153,59 @@ bool Screen::capture(Shot& out, bool include_cursor) {
     return ok;
 }
 
-bool Screen::save_png(const Shot& shot, const Rect& mask, const std::string& path) {
+bool Screen::save_png(const Shot& shot, const Rect& mask, const std::vector<Rect>& extra_masks,
+                      const std::string& path) {
     std::vector<uint8_t> pixels = shot.rgba;
-    int mx0 = std::clamp(mask.x, 0, shot.w), my0 = std::clamp(mask.y, 0, shot.h);
-    int mx1 = std::clamp(mask.x + mask.w, 0, shot.w), my1 = std::clamp(mask.y + mask.h, 0, shot.h);
-    for (int y = my0; y < my1; ++y) {
-        uint8_t* row = pixels.data() + static_cast<size_t>(y) * shot.w * 4;
-        for (int x = mx0; x < mx1; ++x) {
-            uint8_t* p = row + x * 4;
-            p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 255;
+    auto clamp_rect = [&](const Rect& m, int& x0, int& y0, int& x1, int& y1) {
+        x0 = std::clamp(m.x, 0, shot.w);
+        y0 = std::clamp(m.y, 0, shot.h);
+        x1 = std::clamp(m.x + m.w, 0, shot.w);
+        y1 = std::clamp(m.y + m.h, 0, shot.h);
+    };
+    auto black_out = [&](const Rect& m) {
+        int mx0, my0, mx1, my1;
+        clamp_rect(m, mx0, my0, mx1, my1);
+        for (int y = my0; y < my1; ++y) {
+            uint8_t* row = pixels.data() + static_cast<size_t>(y) * shot.w * 4;
+            for (int x = mx0; x < mx1; ++x) {
+                uint8_t* p = row + x * 4;
+                p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 255;
+            }
         }
-    }
+    };
+    // Annotation callouts are filled with the colour around them instead of
+    // black, so a hard band does not cut the text line next to the callout and
+    // confuse OCR line detection.
+    auto cover_with_surroundings = [&](const Rect& m) {
+        int mx0, my0, mx1, my1;
+        clamp_rect(m, mx0, my0, mx1, my1);
+        if (mx1 <= mx0 || my1 <= my0) return;
+        const int ring = 3;
+        long r = 0, g = 0, b = 0, n = 0;
+        for (int y = std::max(0, my0 - ring); y < std::min(shot.h, my1 + ring); ++y) {
+            const uint8_t* row = pixels.data() + static_cast<size_t>(y) * shot.w * 4;
+            for (int x = std::max(0, mx0 - ring); x < std::min(shot.w, mx1 + ring); ++x) {
+                if (x >= mx0 && x < mx1 && y >= my0 && y < my1) continue;
+                const uint8_t* p = row + x * 4;
+                r += p[0]; g += p[1]; b += p[2]; ++n;
+            }
+        }
+        uint8_t cr = 235, cg = 235, cb = 235;
+        if (n > 0) {
+            cr = static_cast<uint8_t>(r / n);
+            cg = static_cast<uint8_t>(g / n);
+            cb = static_cast<uint8_t>(b / n);
+        }
+        for (int y = my0; y < my1; ++y) {
+            uint8_t* row = pixels.data() + static_cast<size_t>(y) * shot.w * 4;
+            for (int x = mx0; x < mx1; ++x) {
+                uint8_t* p = row + x * 4;
+                p[0] = cr; p[1] = cg; p[2] = cb; p[3] = 255;
+            }
+        }
+    };
+    black_out(mask);
+    for (const auto& m : extra_masks) cover_with_surroundings(m);
     std::string size = std::to_string(shot.w) + "x" + std::to_string(shot.h);
     std::string input(reinterpret_cast<const char*>(pixels.data()), pixels.size());
     ProcResult pr = run_capture({"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba",
@@ -176,7 +218,7 @@ bool Screen::save_png(const Shot& shot, const Rect& mask, const std::string& pat
     return true;
 }
 
-const ScreenIndex& Screen::index(const Rect& mask, bool fresh) {
+const ScreenIndex& Screen::index(const Rect& mask, bool fresh, const std::vector<Rect>& extra_masks) {
     if (cache_valid_ && !fresh) return cache_;
     double t0 = now_ms();
     cache_valid_ = false;
@@ -194,7 +236,7 @@ const ScreenIndex& Screen::index(const Rect& mask, bool fresh) {
     cache_.w = shot.w;
     cache_.h = shot.h;
     std::string path = "/tmp/vox-notch-ocr-" + std::to_string(getpid()) + ".png";
-    if (!save_png(shot, mask, path)) {
+    if (!save_png(shot, mask, extra_masks, path)) {
         cache_.ms = static_cast<long>(now_ms() - t0);
         return cache_;
     }
@@ -261,7 +303,12 @@ const ScreenIndex& Screen::index(const Rect& mask, bool fresh) {
     }
     cache_.ms = static_cast<long>(now_ms() - t0);
     cache_valid_ = true;
+    indexed_at_ms_ = now_ms();
     return cache_;
+}
+
+long Screen::cache_age_ms() const {
+    return cache_valid_ ? static_cast<long>(now_ms() - indexed_at_ms_) : 0;
 }
 
 TextMatch Screen::find_text(const ScreenIndex& idx, const std::string& query) {

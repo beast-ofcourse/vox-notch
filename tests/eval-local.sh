@@ -70,7 +70,7 @@ if health; then
     echo "using existing local server on port $PORT"
 else
     args=("$SERVER_BIN" -m "$MODEL_PATH" --host 127.0.0.1 --port "$PORT"
-          -c 4096 --jinja --temp 0 --reasoning off -t 4 -tb 4)
+          -c 4096 -np 1 --jinja --temp 0 --reasoning off -t 4 -tb 4)
     [ -n "$MMPROJ" ] && args+=(-mm "$MMPROJ")
     if [ "$DEVICE" = "none" ]; then
         args+=(-dev none -ngl 0)

@@ -51,6 +51,7 @@ void print_usage() {
             "Usage: vox-notch [options]\n"
             "  (no options)         listen continuously on the microphone and execute voice tasks\n"
             "  --once <wav>         run one utterance WAV through VAD + agent, show overlay, exit\n"
+            "  --realtime           with --once: replay the WAV at real time to measure voice latency\n"
             "  --wavs <a.wav,b.wav> replay several WAV utterances back-to-back, then exit\n"
             "  --task <text>        run a text task (no audio), show overlay, exit\n"
             "  --stt <wav>          transcribe a WAV through the Kilo gateway and exit\n"
@@ -70,19 +71,21 @@ void feed_silence(Vad& vad, int frames) {
 }
 
 // Replays a 16 kHz WAV through the VAD, handing every detected utterance to the agent.
-int replay_wav(Agent& agent, UiModel& ui, Vad& vad, const std::string& path) {
+int replay_wav(Agent& agent, UiModel& ui, Vad& vad, const std::string& path, bool realtime) {
     std::vector<int16_t> pcm;
     std::string err;
     if (!decode_wav_16k(path, pcm, err)) {
         klog("ERROR %s: %s", path.c_str(), err.c_str());
         return -1;
     }
-    klog("REPLAY file=%s samples=%zu dur_ms=%.0f", path.c_str(), pcm.size(), pcm.size() * 1000.0 / kSampleRate);
+    klog("REPLAY file=%s samples=%zu dur_ms=%.0f%s", path.c_str(), pcm.size(),
+         pcm.size() * 1000.0 / kSampleRate, realtime ? " realtime" : "");
     int segments = 0;
     size_t pos = 0;
     while (pos + kFrameSamples <= pcm.size()) {
         Vad::Kind ev = vad.feed(pcm.data() + pos);
         pos += kFrameSamples;
+        if (realtime) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         if (ev == Vad::Kind::Started) {
             klog("VAD speech_start");
             ui.set_phase(Phase::Hearing);
@@ -169,6 +172,7 @@ int main(int argc, char** argv) {
     std::string operand;
     std::vector<std::string> wavs;
     int linger_ms = 600;
+    bool realtime = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -210,6 +214,8 @@ int main(int argc, char** argv) {
             mode = "ocr";
         } else if (a == "--linger") {
             linger_ms = atoi(need("--linger").c_str());
+        } else if (a == "--realtime") {
+            realtime = true;
         } else {
             fprintf(stderr, "unknown option: %s\n", a.c_str());
             print_usage();
@@ -313,6 +319,7 @@ int main(int argc, char** argv) {
     if (mode == "live") {
         worker = std::thread([&] {
             if (!wait_local_model()) return;
+            agent.warmup();
             ui.set_phase(Phase::Listening, "");
             klog("LISTEN ready");
             std::thread listener([&] {
@@ -369,7 +376,7 @@ int main(int argc, char** argv) {
                 agent.run_text(operand);
             } else if (mode == "once") {
                 Vad vad;
-                int n = replay_wav(agent, ui, vad, operand);
+                int n = replay_wav(agent, ui, vad, operand, realtime);
                 klog("REPLAY done segment_count=%d", n);
             } else if (mode == "wavs") {
                 for (size_t i = 0; i < wavs.size(); ++i) {
@@ -379,7 +386,7 @@ int main(int argc, char** argv) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(250));
                     }
                     Vad vad;
-                    int n = replay_wav(agent, ui, vad, wavs[i]);
+                    int n = replay_wav(agent, ui, vad, wavs[i], false);
                     klog("REPLAY done file=%s segment_count=%d", wavs[i].c_str(), n);
                 }
             }

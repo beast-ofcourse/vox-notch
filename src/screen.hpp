@@ -43,18 +43,22 @@ public:
     ~Screen();
     bool init(std::string& err);
     bool capture(Shot& out, bool include_cursor = false);
-    const ScreenIndex& index(const Rect& mask, bool fresh = false);
+    const ScreenIndex& index(const Rect& mask, bool fresh = false,
+                             const std::vector<Rect>& extra_masks = {});
     void invalidate() { cache_valid_ = false; }
     bool cache_valid() const { return cache_valid_; }
+    long cache_age_ms() const;
     static TextMatch find_text(const ScreenIndex& idx, const std::string& query);
     static std::string format_lines(const ScreenIndex& idx, size_t max_chars = 3600);
     int width() const { return width_; }
     int height() const { return height_; }
 
 private:
-    bool save_png(const Shot& shot, const Rect& mask, const std::string& path);
+    bool save_png(const Shot& shot, const Rect& mask, const std::vector<Rect>& extra_masks,
+                  const std::string& path);
     GDBusConnection* conn_ = nullptr;
     int width_ = 0, height_ = 0;
     ScreenIndex cache_;
     bool cache_valid_ = false;
+    double indexed_at_ms_ = 0;
 };

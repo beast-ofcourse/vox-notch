@@ -93,6 +93,7 @@ VoxNotch** to the KDE app launcher. Autostart at login is **off** by default
 | --- | --- |
 | `--task <text>` | Run one text task and exit |
 | `--once <wav>` | Run one utterance WAV through VAD and the agent |
+| `--realtime` | With `--once`: replay the WAV at real time to measure voice latency |
 | `--wavs <a,b>` | Replay several WAV utterances |
 | `--stt <wav>` | Transcribe a WAV via the gateway |
 | `--vad <wav>` | Print VAD segments |
@@ -127,6 +128,7 @@ VOX_BACKEND=local vox-notch --task "What is 2 + 2?"
 | `VOX_LLAMA_NGL` | `99` | GPU layers offloaded to the local device |
 | `VOX_LLAMA_PORT` | `8080` | Local server port |
 | `VOX_LLAMA_LOG` | `~/.local/state/vox-notch/llama-server.log` | Local server log |
+| `VOX_WARMUP` | `1` | Prefill the static prompt prefix into the local KV cache at startup (`0` disables) |
 | `VOX_BACKEND` | ask in dialog | Install launcher only: `kilo` or `local` skips the dialog (autostart uses `kilo`) |
 
 The installed launcher loads shared `env`, then `kilo.env` or `local.env`;

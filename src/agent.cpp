@@ -151,6 +151,42 @@ json tool_defs() {
            {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
         {{"type", "function"},
          {"function",
+          {{"name", "point"},
+           {"description", "Show an animated pointer ring and arrow on screen at visible text (matched by OCR) or at x,y coordinates, without clicking. Optional label adds a short callout."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties",
+              {{"text", {{"type", "string"}}},
+               {"x", {{"type", "number"}}},
+               {"y", {{"type", "number"}}},
+               {"label", {{"type", "string"}}}}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "draw"},
+           {"description", "Draw an annotation shape on screen: circle or rect around the box (x,y)-(x2,y2), or arrow/line from (x,y) to (x2,y2). Optional label adds a callout."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties",
+              {{"shape", {{"type", "string"}, {"enum", {"circle", "rect", "arrow", "line"}}}},
+               {"x", {{"type", "number"}}},
+               {"y", {{"type", "number"}}},
+               {"x2", {{"type", "number"}}},
+               {"y2", {{"type", "number"}}},
+               {"label", {{"type", "string"}}}}},
+             {"required", {"shape", "x", "y", "x2", "y2"}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "note"},
+           {"description", "Show a short text callout on screen at x,y (default top-center). This is an on-screen note, not typing into an app."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties",
+              {{"text", {{"type", "string"}}},
+               {"x", {{"type", "number"}}},
+               {"y", {{"type", "number"}}}}},
+             {"required", {"text"}}}}}}},
+        {{"type", "function"},
+         {"function",
           {{"name", "scroll"},
            {"description", "Scroll at the current pointer position. Positive dy scrolls down."},
            {"parameters", {{"type", "object"}, {"properties", {{"dy", {{"type", "number"}}}}}, {"required", {"dy"}}}}}}},
@@ -182,6 +218,9 @@ std::string action_detail(const std::string& name, const json& args) {
     else if (name == "click" && args.contains("x") && args.contains("y")) s = args["x"].dump() + ", " + args["y"].dump();
     else if (name == "click_text" && args.contains("text")) s = args["text"].dump();
     else if (name == "scroll" && args.contains("dy")) s = args["dy"].dump();
+    else if (name == "point" && args.contains("text")) s = args["text"].dump();
+    else if (name == "draw" && args.contains("shape")) s = args["shape"].dump();
+    else if (name == "note" && args.contains("text")) s = args["text"].dump();
     if (s.size() > 70) s = s.substr(0, 69) + "…";
     return name + " " + s;
 }
@@ -230,7 +269,11 @@ std::string Agent::system_prompt() {
                "the done tool. The user message gives the task and the current screen OCR lines "
                "('x,y: text' with center coordinates). Use click_text with the exact visible "
                "label to click buttons, click for coordinates, type for literal text, key for "
-               "shortcuts such as Return or ctrl+s, launch for apps. Tasks can require several "
+               "shortcuts such as Return or ctrl+s, launch for apps. point(text or x,y, label), "
+               "draw(shape, x, y, x2, y2, label) and note(text, x, y) show annotations on screen "
+               "without clicking or typing: when asked to point, circle, highlight, underline, "
+               "draw or write on screen, use only point/draw/note, never click, type or key. "
+               "Tasks can require several "
                "actions: execute every requested action (for example, for 'type ... and press "
                "Return' call type(...) and key(\"Return\")), then call done(reply). Put all actions "
                "and done in the same reply.";
@@ -264,16 +307,33 @@ std::string Agent::system_prompt() {
            "using click_text; never invent coordinates. Call look() only for a fresh screen read "
            "after the screen changes.\n"
            "- scroll(dy) scrolls at the pointer (positive = down).\n"
+           "- On-screen annotations: point(text, label) points at visible text, or point(x,y,label) "
+           "points at coordinates; note(text,x,y) shows a note; draw(shape,x,y,x2,y2,label) draws "
+           "circle, rect, arrow or line. Use them when the user asks to point, highlight, circle, "
+           "draw or show something, and do not click or type when only annotating.\n"
            "Examples:\n"
            "User: \"Open calculator\" -> launch(\"calculator\"), done(\"Opened calculator.\")\n"
            "User: \"Open calculator and calculate 12 times 8\" -> launch(\"calculator\"), type(\"12*8\"), done(\"96\")\n"
            "User: \"Type hello world into the terminal\" -> type(\"hello world\"), done(\"Typed it.\")\n"
+           "User: \"Point at the Save button\" -> point(\"Save\", \"Save is here\"), done(\"Pointed at Save.\")\n"
+           "User: \"Circle the address field\" -> draw(\"circle\", x0, y0, x1, y1, \"Address\"), done(\"Circled it.\")\n"
            "User: \"What is 2 + 2?\" -> done(\"4\")\n"
            "- Always finish with done(reply); reply is shown to the user in the notch overlay.";
 }
 
 Agent::~Agent() {
     if (pf_thread_.joinable()) pf_thread_.join();
+}
+
+void Agent::warmup() {
+    if (!cfg_.local_model || !cfg_.warmup) return;
+    json messages = json::array();
+    messages.push_back({{"role", "system"}, {"content", system_prompt()}});
+    append_local_examples(messages);
+    messages.push_back({{"role", "user"}, {"content", "warmup"}});
+    json tools = tool_defs();
+    ChatResult r = kilo_.chat(messages, &tools, "auto", 1);
+    klog("WARMUP prefix ms=%ld%s%s", r.ms, r.error.empty() ? "" : " error=", r.error.c_str());
 }
 
 void Agent::prefetch_on_speech() {
@@ -291,7 +351,12 @@ void Agent::prefetch_on_speech() {
     if (task_active_ || pf_thread_.joinable()) return;
     pf_done_ = false;
     pf_thread_ = std::thread([this] {
-        screen_.index(ui_.overlay_rect(), true);
+        auto masks = ui_.annotation_masks();
+        ui_.clear_annotations();
+        // A valid index from the last few seconds is still accurate; only
+        // re-OCR when the screen changed or the snapshot is stale.
+        bool fresh = !screen_.cache_valid() || screen_.cache_age_ms() > 4000;
+        screen_.index(ui_.overlay_rect(), fresh, masks);
         std::lock_guard<std::mutex> lk(pf_mu_);
         pf_done_ = true;
     });
@@ -311,9 +376,16 @@ std::string Agent::screen_snapshot() {
     }
     if (pending.joinable()) pending.join();
 
-    const ScreenIndex& idx = screen_.index(ui_.overlay_rect(), !had_prefetch);
+    const ScreenIndex& idx = had_prefetch
+                                 ? screen_.index(ui_.overlay_rect(), false)
+                                 : screen_.index(ui_.overlay_rect(), true, ui_.annotation_masks());
+    if (!had_prefetch) ui_.clear_annotations();
     klog("SCREEN snapshot lines=%zu w=%d h=%d ocr_ms=%ld%s", idx.lines.size(), idx.w, idx.h, idx.ms,
          had_prefetch ? " prefetched_during_speech" : "");
+    return screen_text(idx);
+}
+
+std::string Agent::screen_text(const ScreenIndex& idx) {
     std::string lines = Screen::format_lines(idx, 2400);
     int w = idx.w > 0 ? idx.w : screen_.width();
     int h = idx.h > 0 ? idx.h : screen_.height();
@@ -360,7 +432,9 @@ void Agent::run_loop(const json& user_content, const char* mode) {
     auto start_prefetch = [&] {
         join_prefetch();
         prefetch_active = true;
-        prefetch = std::thread([&] { screen_.index(ui_.overlay_rect(), true); });
+        prefetch = std::thread([&] {
+            screen_.index(ui_.overlay_rect(), true, ui_.annotation_masks());
+        });
     };
 
     for (int step = 0; step < cfg_.max_steps; ++step) {
@@ -399,7 +473,10 @@ void Agent::run_loop(const json& user_content, const char* mode) {
             double tt0 = now_ms();
             std::string result = args_ok ? execute_tool(tc.name, args, done, reply)
                                          : "error: tool arguments must be a JSON object";
-            if (tc.name != "done") screen_.invalidate();
+            if (tc.name != "done" && tc.name != "point" && tc.name != "draw" &&
+                tc.name != "note") {
+                screen_.invalidate();
+            }
             std::string shown = result.size() > 180 ? result.substr(0, 180) + "…" : result;
             klog("TOOL_RESULT %s ms=%.0f %s", tc.name.c_str(), now_ms() - tt0, shown.c_str());
             tool_messages.push_back({{"role", "tool"}, {"tool_call_id", tc.id}, {"content", result}});
@@ -531,7 +608,8 @@ std::string Agent::execute_tool(const std::string& name, const json& args, bool&
         if (!args.contains("text") || !args["text"].is_string())
             return "error: text (string) is required";
         std::string query = args["text"].get<std::string>();
-        const ScreenIndex& idx = screen_.index(ui_.overlay_rect(), !screen_.cache_valid());
+        const ScreenIndex& idx =
+            screen_.index(ui_.overlay_rect(), !screen_.cache_valid(), ui_.annotation_masks());
         klog("OCR ms=%ld lines=%zu query=%s", idx.ms, idx.lines.size(), query.c_str());
         TextMatch m = Screen::find_text(idx, query);
         if (!m.found) {
@@ -543,12 +621,129 @@ std::string Agent::execute_tool(const std::string& name, const json& args, bool&
         return "ok: clicked \"" + m.text + "\" at " + std::to_string(m.x) + "," + std::to_string(m.y);
     }
     if (name == "look") {
-        const ScreenIndex& idx = screen_.index(ui_.overlay_rect(), !screen_.cache_valid());
+        const ScreenIndex& idx =
+            screen_.index(ui_.overlay_rect(), !screen_.cache_valid(), ui_.annotation_masks());
         klog("OCR ms=%ld lines=%zu query=<look>", idx.ms, idx.lines.size());
         if (idx.lines.empty())
             return "Screen " + std::to_string(idx.w) + "x" + std::to_string(idx.h) + ": no text detected";
         return "Screen " + std::to_string(idx.w) + "x" + std::to_string(idx.h) +
                " visible text lines (x,y: text):\n" + Screen::format_lines(idx);
+    }
+    if (name == "point" || name == "draw" || name == "note") {
+        auto number = [&](const char* key, double& out) {
+            if (!args.contains(key) || !args[key].is_number()) return false;
+            out = args[key].get<double>();
+            return std::isfinite(out);
+        };
+        int sw = screen_.width() > 0 ? screen_.width() : 1920;
+        int sh = screen_.height() > 0 ? screen_.height() : 1080;
+        auto clamp_xy = [&](double& x, double& y) {
+            x = std::clamp(x, 0.0, sw - 1.0);
+            y = std::clamp(y, 0.0, sh - 1.0);
+        };
+        auto take_label = [&]() {
+            std::string label;
+            if (args.contains("label") && args["label"].is_string()) label = trim(args["label"].get<std::string>());
+            if (label.size() > 72) label = label.substr(0, 71) + "…";
+            return label;
+        };
+        Annotation a;
+        a.created_ms = now_ms();
+        a.label = take_label();
+
+        if (name == "point") {
+            a.kind = AnnoKind::Point;
+            double x = 0, y = 0;
+            bool has_xy = number("x", x) && number("y", y);
+            std::string query;
+            if (args.contains("text") && args["text"].is_string()) query = trim(args["text"].get<std::string>());
+            std::string target;
+            if (!query.empty()) {
+                const ScreenIndex& idx =
+                    screen_.index(ui_.overlay_rect(), !screen_.cache_valid(), ui_.annotation_masks());
+                klog("OCR ms=%ld lines=%zu query=%s", idx.ms, idx.lines.size(), query.c_str());
+                TextMatch m = Screen::find_text(idx, query);
+                if (m.found) {
+                    a.x = m.x;
+                    a.y = m.y;
+                    a.target_w = m.w;
+                    a.target_h = m.h;
+                    target = "\"" + m.text + "\"";
+                } else if (has_xy) {
+                    a.x = x;
+                    a.y = y;
+                    target = "coordinates";
+                } else {
+                    std::string vis = Screen::format_lines(idx, 900);
+                    return "error: text \"" + query +
+                           "\" not found on screen. Visible lines (x,y: text):\n" +
+                           (vis.empty() ? "(no text detected)" : vis);
+                }
+            } else if (has_xy) {
+                a.x = x;
+                a.y = y;
+                target = "coordinates";
+            } else {
+                return "error: point needs text or x,y";
+            }
+            clamp_xy(a.x, a.y);
+            layout_annotation(a, sw, sh);
+            ui_.add_annotation(a);
+            return "ok: pointed at " + target + " at " + std::to_string(static_cast<int>(std::lround(a.x))) +
+                   "," + std::to_string(static_cast<int>(std::lround(a.y)));
+        }
+
+        if (name == "draw") {
+            if (!args.contains("shape") || !args["shape"].is_string())
+                return "error: shape (string) is required";
+            std::string shape = args["shape"].get<std::string>();
+            double x = 0, y = 0, x2 = 0, y2 = 0;
+            if (!number("x", x) || !number("y", y) || !number("x2", x2) || !number("y2", y2))
+                return "error: numeric x, y, x2, y2 are required";
+            clamp_xy(x, y);
+            clamp_xy(x2, y2);
+            if (shape == "circle") a.kind = AnnoKind::Circle;
+            else if (shape == "rect") a.kind = AnnoKind::Rect;
+            else if (shape == "arrow") a.kind = AnnoKind::Arrow;
+            else if (shape == "line") a.kind = AnnoKind::Line;
+            else return "error: unknown shape '" + shape + "'";
+            if ((a.kind == AnnoKind::Circle || a.kind == AnnoKind::Rect) &&
+                (std::abs(x2 - x) < 4 || std::abs(y2 - y) < 4))
+                return "error: box is too small";
+            if ((a.kind == AnnoKind::Arrow || a.kind == AnnoKind::Line) &&
+                std::hypot(x2 - x, y2 - y) < 4)
+                return "error: line is too short";
+            a.x = x;
+            a.y = y;
+            a.x2 = x2;
+            a.y2 = y2;
+            layout_annotation(a, sw, sh);
+            ui_.add_annotation(a);
+            return "ok: drew " + shape + " (" + std::to_string(static_cast<int>(std::lround(x))) + "," +
+                   std::to_string(static_cast<int>(std::lround(y))) + ")-(" +
+                   std::to_string(static_cast<int>(std::lround(x2))) + "," +
+                   std::to_string(static_cast<int>(std::lround(y2))) + ")" +
+                   (a.label.empty() ? "" : " label=\"" + a.label + "\"");
+        }
+
+        if (!args.contains("text") || !args["text"].is_string())
+            return "error: text (string) is required";
+        std::string text = trim(args["text"].get<std::string>());
+        if (text.empty()) return "error: text is empty";
+        if (text.size() > 120) text = text.substr(0, 119) + "…";
+        double x = sw / 2.0, y = 104;
+        number("x", x);
+        number("y", y);
+        clamp_xy(x, y);
+        a.kind = AnnoKind::Text;
+        a.x = x;
+        a.y = y;
+        a.label = std::move(text);
+        layout_annotation(a, sw, sh);
+        ui_.add_annotation(a);
+        return "ok: wrote \"" + a.label + "\" on screen at " +
+               std::to_string(static_cast<int>(std::lround(x))) + "," +
+               std::to_string(static_cast<int>(std::lround(y)));
     }
     if (name == "scroll") {
         if (!args.contains("dy") || !args["dy"].is_number())

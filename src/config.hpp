@@ -21,6 +21,7 @@ struct Config {
     int max_steps = 6;
     int timeout_s = 0;
     bool local_model = false;
+    bool warmup = true;
     LocalLlmConfig llm;
 
     static Config from_env() {
@@ -39,6 +40,7 @@ struct Config {
         if (const char* v = std::getenv("VOX_LLAMA_NGL"); v && *v) c.llm.ngl = v;
         if (const char* v = std::getenv("VOX_LLAMA_PORT"); v && *v) c.llm.port = v;
         if (const char* v = std::getenv("VOX_LLAMA_LOG"); v) c.llm.log_path = v;
+        if (const char* v = std::getenv("VOX_WARMUP"); v) c.warmup = atoi(v) != 0;
         while (!c.base_url.empty() && c.base_url.back() == '/') c.base_url.pop_back();
         c.local_model = c.base_url.find("127.0.0.1") != std::string::npos ||
                         c.base_url.find("localhost") != std::string::npos ||

@@ -32,7 +32,7 @@ std::vector<std::string> server_args(const LocalLlmConfig& cfg) {
     std::vector<std::string> args = {
         cfg.server, "-m", cfg.model,
         "--host", "127.0.0.1", "--port", cfg.port,
-        "-c", "4096", "--jinja", "--temp", "0", "--reasoning", "off",
+        "-c", "4096", "-np", "1", "--jinja", "--temp", "0", "--reasoning", "off",
         "-t", "4", "-tb", "4",
     };
     if (!cfg.mmproj.empty()) {

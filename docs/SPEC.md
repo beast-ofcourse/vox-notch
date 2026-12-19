@@ -160,12 +160,17 @@ All tools take a JSON object. The model returns standard OpenAI `tool_calls`.
 | `click` | `x, y: number`, `button?: left\|right\|middle`, `clicks?: 1\|2` | Animates the cursor from its current position to logical desktop pixel `(x, y)` (45–150 ms smoothstep, 4–18 steps), then clicks. Fractional coordinates in `(0,1]` are treated as screen fractions and scaled. |
 | `click_text` | `text: string` | Runs OCR on the current screen (overlay masked out), matches the text with exact/partial token matching and filler-word stripping, then animates the cursor there and clicks. |
 | `look` | none | Returns the active OCR text lines with logical `(x,y)` centers and screen size. |
+| `point` | `text?: string`, `x?: number`, `y?: number`, `label?: string` | Points at visible text (OCR match, box size included) or at `(x,y)` with an animated ring, pulse and an arrow to an optional label callout. Never clicks. |
+| `draw` | `shape: circle\|rect\|arrow\|line`, `x, y, x2, y2: number`, `label?: string` | Draws a circle/rectangle around the box `(x,y)-(x2,y2)` or an arrow/line between the points, with an optional label callout. |
+| `note` | `text: string`, `x?: number`, `y?: number` | Shows a short text callout on screen (default top-center). This is an on-screen note, not typing into an app. |
 | `scroll` | `dy: number` | Scrolls at the pointer (`REL_WHEEL`, positive = down, clamped to ±25 notches). |
 | `done` | `reply: string` | Finishes the task; `reply` is shown in the notch overlay. Used directly for questions and small talk. |
 
 The loop runs at most `KILO_MAX_STEPS` (default 6) model steps. After every
 tool execution the cached OCR index is invalidated; the next `look` or
-`click_text` re-captures and re-runs OCR.
+`click_text` re-captures and re-runs OCR. Annotation tools (`point`, `draw`,
+`note`) do not invalidate it: they change nothing on screen that matters to
+OCR, and their callouts are masked out of later snapshots.
 
 ### System prompt contract
 
@@ -229,6 +234,14 @@ typing, combinations and Escape on X11 and Qt/KDE apps.
 - While a task runs, the always-on capture thread still switches the dot to
   `HEARING…` when it detects speech for the next queued request; the task
   worker then takes over the phase on the next `THINKING…`/`ACTING` step.
+- **Annotation layer**: a second, fullscreen GTK4 layer-shell window
+  (`layer=overlay`, all four edges anchored, no keyboard, exclusive zone 0,
+  namespace `vox-notch-annotations`) with an empty input region
+  (`gdk_surface_set_input_region`) so it is click-through. A
+  `GtkDrawingArea` paints points, circles, rectangles, arrows, lines and text
+  callouts with Cairo/Pango, with a short reveal animation and a pulse on
+  points. It is hidden when there are no annotations and cleared when the
+  next utterance starts. Its callout rectangles are excluded from OCR.
 
 ## 9. Configuration
 
@@ -258,6 +271,7 @@ never prompts.
 | `VOX_LLAMA_NGL` | `99` | Layers offloaded to the local device |
 | `VOX_LLAMA_PORT` | `8080` | Local server port and health-check port |
 | `VOX_LLAMA_LOG` | `$XDG_STATE_HOME/vox-notch/llama-server.log` | Local server log |
+| `VOX_WARMUP` | `1` | Prefill the static prompt prefix into the local model's KV cache at startup (`0` disables) |
 | `VOX_BACKEND` | unset (launcher asks) | Installed launcher: `kilo` or `local` skips the dialog (autostart uses `kilo`) |
 
 ### Managed local llama.cpp server
@@ -283,6 +297,7 @@ for the app to exit before notifying, so the local server is gone as well.
 | `vox-notch` (installed launcher) | Asks Kilo or Local, then continuous listening; `VOX_BACKEND=kilo\|local` skips the dialog |
 | `vox-notch --task "text"` | Text task, one-shot |
 | `vox-notch --once file.wav` | One utterance WAV → VAD → agent |
+| `vox-notch --once file.wav --realtime` | Same, replaying the WAV at real time to measure voice latency |
 | `vox-notch --wavs a.wav,b.wav` | Several WAV utterances back-to-back |
 | `vox-notch --stt file.wav` | Transcribe a WAV via the gateway |
 | `vox-notch --vad file.wav` | Print VAD speech segments |
@@ -353,7 +368,7 @@ reasoning disabled, gateway over the network.
 | Stage | Measured |
 | --- | --- |
 | `parecord` first audio frame | ~90 ms after start |
-| VAD end-of-speech hangover | 360 ms (by design) |
+| VAD end-of-speech hangover | 280 ms (by design) |
 | Audio + tools → tool calls | 1.51–1.79 s (one round trip, includes `launch`/`type`/`done`) |
 | Text + tools → tool calls | 0.79–1.43 s typical; outliers 3–4.3 s observed |
 | `launch` (gtk-launch + 280 ms focus settle) | 369–375 ms (was 5.3 s before launcher fix) |
@@ -366,6 +381,30 @@ reasoning disabled, gateway over the network.
 | **Voice "What is two plus two?" → reply "4"** | **~1.6 s** |
 | **Voice "Click the button that says PRESS ME" → clicked + reply** | **3.53 s** (two model round trips; OCR snapshot hidden while speaking, click step 62 ms) |
 | **Text "Open calculator and calculate 12 times 8" → KCalc shows 96 + reply** | **~3.9 s** one-shot including ~1.6 s synchronous OCR (2.24 s agent loop; one round trip with 3 batched calls) |
+
+### Voice-path latency (local backend)
+
+The eval measures text tasks; real voice adds endpointing, audio encoding and
+prompt prefill after the user stops speaking. Measured on the test machine
+(Ryzen 5 7520U, Vulkan RADV, LFM3-Omni-2B Q4_K_M):
+
+- `llama-server` prefill runs at ~108–143 tok/s and generation at ~11 tok/s,
+  so prompt tokens are expensive: every 100 new prompt tokens cost ~0.8 s.
+- The static prefix (system prompt + few-shot examples + tool schema) is
+  ~1.5 k tokens, i.e. ~14 s of cold prefill. `Agent::warmup()` prefills it
+  once at startup, before listening. Subsequent requests reuse it from the KV
+  cache.
+- `llama-server` defaults to four parallel slots (`-np -1`). With one user,
+  consecutive requests land on different slots and lose the KV prefix, so the
+  managed server and the eval harness start it with `-np 1`.
+- Thread count 8 was slower than 4 on this CPU (8.7 vs 11.1 tok/s
+  generation); KV-cache quantization (`q8_0`) and flash attention were
+  neutral. The remaining limits are generation speed and per-utterance prompt
+  tokens.
+- VAD hangover was reduced from 360 to 280 ms; the WAV replay keeps 80 ms of
+  tail after the last voiced frame.
+- `--once <wav> --realtime` replays at real time so the log timestamps show
+  true post-speech latency instead of instant file replay.
 
 ## 13. Local backend benchmark (llama.cpp, LFM3-Omni-2B)
 
@@ -559,7 +598,55 @@ Not yet verified/known limits:
    small text planner, a noisy/dense OCR eval fixture, and a repeated-failure
    loop guard.
 
-## 16. Changelog
+## 16. Deferred: spoken replies (TinyTTS)
+
+Status: **deferred**, not implemented. The notch reply is text-only today.
+
+Plan when picked up: speak the model's final `reply` with
+[`tronghieuit/tiny-tts`](https://github.com/tronghieuit/tiny-tts) (Apache-2.0,
+~1.6 M parameters, 3.4 MB FP16 ONNX, 44.1 kHz). Research so far:
+
+- The npm package `tiny-tts@5.0.1` runs on Node (`onnxruntime-node`,
+  `wavefile`) with a pure-JS G2P (CMU dictionary + small G2P model) and
+  auto-downloads `tinytts.onnx` (~6 MB) from Hugging Face. No Python needed.
+- Measured on this machine: ~0.4 s to require the package, ~2.7 s ONNX
+  session init (with `onnxruntime-node` 1.19), then ~0.2–0.5 s to synthesize a
+  short sentence. Startup dominates, so the plan is a persistent Node helper
+  fed over stdin/stdout, not a process per reply.
+- Playback can use `paplay`/`pw-play` (already available). Synthesis must run
+  asynchronously so listening and the next task are not blocked.
+- Would add `VOX_TTS=0|1` config, an install-time model/helper setup in
+  `scripts/install-user.sh`, and failure handling that silently falls back to
+  the text notch.
+
+Why deferred: it adds a Node runtime dependency and ~300 MB of
+`onnxruntime-node` install for ~0.2–0.5 s of speech per reply, while the
+current priority is the voice-to-action latency and on-screen annotation
+work.
+
+## 17. Changelog
+
+- **2026-12-19 — on-screen annotations (`point`, `draw`, `note`)**
+  - New fullscreen click-through Cairo annotation layer drawn over the desktop:
+    animated point rings with pulse and arrow-to-label, circles, rectangles,
+    arrows, lines and text callouts.
+  - New agent tools `point` (OCR text or coordinates), `draw`
+    (circle/rect/arrow/line) and `note` (text callout). Annotation tools do not
+    invalidate the OCR cache, and their callouts are masked from later OCR
+    snapshots.
+  - `Screen::save_png` accepts extra mask rectangles and fills them with the
+    surrounding colour instead of black, so masked callouts do not cut text
+    lines and confuse OCR line detection.
+- **2026-12-19 — voice-path latency: single slot, prefix warmup, shorter hangover**
+  - `llama-server` now starts with `-np 1` (app and eval harness). The default
+    four slots made consecutive requests miss the KV prefix cache, re-prefilling
+    the static prompt at ~110 tok/s.
+  - `Agent::warmup()` prefills the static prompt prefix (system + few-shot +
+    tools) at live startup; `VOX_WARMUP=0` disables it.
+  - VAD end-of-speech hangover 360 → 280 ms.
+  - Added `--once <wav> --realtime` for honest voice-latency measurements and
+    measured thread/KV-cache/flash-attention variants (only thread count 8
+    changed anything, and it was slower).
 
 - **2026-12-19 — local-model eval + screen-first flow fixes**
   - Added `vox-eval-window`, `tests/eval_report.py`, and `tests/eval-local.sh`:

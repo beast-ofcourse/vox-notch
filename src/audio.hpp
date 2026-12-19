@@ -36,7 +36,7 @@ public:
 
 private:
     static constexpr int kPrerollFrames = 8;      // 160 ms
-    static constexpr int kSilenceFrames = 18;     // 360 ms hangover
+    static constexpr int kSilenceFrames = 14;     // 280 ms hangover
     static constexpr int kOnsetFrames = 2;        // 40 ms above threshold
     static constexpr int kTailFrames = 4;         // 80 ms kept after last voiced frame
     static constexpr int kMinVoicedFrames = 6;    // 120 ms of actual speech
