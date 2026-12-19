@@ -1,0 +1,415 @@
+# VoxNotch — Specification
+
+A minimal, fast, voice-driven computer-use assistant for KDE Plasma 6 on Wayland,
+written in C++20. It listens continuously, understands speech and acts on the
+desktop through tools, and shows every AI reply in a notch overlay at the top
+center of the screen.
+
+## 1. Goals
+
+- **Continuous, hands-free voice loop.** Always listening while idle; an
+  utterance ends when the speaker stops, and the next utterance is accepted
+  immediately after the task finishes.
+- **Blazingly fast.** No separate speech-to-text round trip: the utterance WAV
+  goes straight to an audio-capable model that answers with tool calls. Simple
+  tasks complete in **one** model round trip, ~1.5–2.2 s from end of speech.
+- **Visible computer use.** Mouse movement is animated across the screen in
+  software before each click; keyboard typing and shortcuts are injected as
+  real input devices; app launches are real desktop launches.
+- **Minimal footprint.** One C++ binary, vendored JSON header, no runtime
+  dependencies beyond what a KDE desktop already ships (GTK4 for the overlay,
+  `parecord`, `ffmpeg`, `tesseract`, `curl`, `gtk-launch`/`xdg-open`).
+- **AI from the Kilo gateway.** OpenAI-compatible Chat Completions at
+  `https://ai-gateway.kilo.ai/api/v1`, free models without an API key,
+  optional `KILO_API_KEY` for higher limits.
+- **Reply in the notch.** A top-center, rounded-bottom dark pill rendered as a
+  Wayland overlay layer, never stealing keyboard focus.
+
+## 2. Non-goals
+
+- Windows, macOS, X11-only desktops, GNOME, or multi-monitor layouts.
+- General-purpose chat UI, conversation history, wake-word training.
+- Cloud screenshot upload. Screens are read locally via KWin capture + OCR;
+  no pixels leave the machine. Only the microphone utterance WAV is sent to
+  the gateway (base64 inside the chat request).
+- Being a sandboxed security boundary. The tool acts with the user's desktop
+  privileges and can press any key or click anywhere; run it only on a desktop
+  you are willing to let it control. The overlay is non-interactive and cannot
+  be used to hijack input.
+
+## 3. Architecture
+
+```
+ microphone ──parecord──▶ LiveCapture ──20 ms PCM frames──▶ Vad
+                                                            │ utterance (16 kHz mono WAV)
+                                                            ▼
+                                       KiloClient.chat(audio + tools) ◀──┐
+                                                            │ tool_calls │ tool results
+                                                            ▼            │
+                                                       Agent loop ───────┘
+                                                            │
+                 ┌──────────────────┬───────────────────────┼─────────────────────┐
+                 ▼                  ▼                       ▼                     ▼
+              launch()          Input (uinput)         Screen (KWin         Overlay (GTK4 +
+         gtk-launch/xdg-open  pointer + keyboard    ScreenShot2 + OCR)     gtk4-layer-shell)
+                              animated cursor,       tesseract --psm 6      notch pill, polled
+                              keys, type()           prefetched during     from UiModel
+                                                     LLM thinking
+```
+
+### Source layout
+
+| File | Responsibility |
+| --- | --- |
+| `src/main.cpp` | CLI modes, live listening loop, replay/VAD/OCR/STT test modes |
+| `src/config.hpp` | Environment configuration |
+| `src/util.hpp` | Timestamped logging, base64, string helpers |
+| `src/proc.hpp` | `fork`/`exec` capture helper with timeouts and non-blocking I/O |
+| `src/kilo.{hpp,cpp}` | Kilo gateway HTTP client (via `curl`), request retry, audio STT |
+| `src/audio.{hpp,cpp}` | WAV encoder, WAV decode via `ffmpeg`, `parecord` capture, energy VAD |
+| `src/input.{hpp,cpp}` | `/dev/uinput` virtual pointer + keyboard, cursor animation, keymap |
+| `src/screen.{hpp,cpp}` | KWin ScreenShot2 over GDBus, PNG for OCR, tesseract TSV parser, text matcher |
+| `src/agent.{hpp,cpp}` | System prompt, tool schema, tool execution, agent loop, launch helpers |
+| `src/overlay.{hpp,cpp}` | GTK4 + layer-shell notch window, CSS, UI update tick |
+| `src/ui.hpp` | Thread-safe UI model shared between worker and GTK main loop |
+
+## 4. Fast path
+
+1. `parecord --raw --format=s16le --rate=16000 --channels=1 --latency-msec=20`
+   streams 640-byte (20 ms) frames from the default PulseAudio/PipeWire source;
+   the first 200 ms after each capture start are discarded so the stream's
+   startup transient cannot trip the VAD.
+2. VAD keeps an 8-frame (160 ms) pre-roll, requires 2 consecutive frames (40 ms)
+   above an adaptive threshold (`max(3.2 × noise_floor, 120)`), ends after
+   360 ms of silence or 15 s, trims to the last voiced frame + 80 ms, and
+   discards utterances with fewer than 6 voiced frames (120 ms).
+3. The utterance is wrapped in an in-memory WAV and sent **directly** as an
+   `input_audio` content part to the model, together with the tool schema and
+   `reasoning: {enabled: false}`, `temperature: 0`, `max_tokens: 420`.
+4. The model replies with tool calls. Independent calls (including the final
+   `done`) are requested in the same reply, so the common case is a single
+   gateway round trip. Tool calls execute in order; `done(reply)` ends the task
+   and displays `reply` in the overlay.
+5. While the model thinks, a background thread speculatively captures the
+   screen and runs OCR, hiding the ~0.8 s OCR cost for `look`/`click_text`
+   tasks.
+
+There is no separate STT call on the fast path. `--stt` exists only as an
+optional diagnostic.
+
+### Model
+
+Default: `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`.
+
+- Free (no auth required at the gateway), accepts audio, images and tools.
+- `reasoning: {enabled: false}` is essential: it removes multi-second
+  reasoning latency while keeping tool-call accuracy.
+- Overridable with `KILO_MODEL`; the client automatically drops the
+  `reasoning` field if a model rejects it and retries once on transient
+  gateway errors.
+
+## 5. Tool API
+
+All tools take a JSON object. The model returns standard OpenAI `tool_calls`.
+
+| Tool | Arguments | Behavior |
+| --- | --- | --- |
+| `launch` | `target: string` | Opens an app alias (`calculator`, `terminal`, `files`, `browser`, `settings`) via `gtk-launch`, a URL via `xdg-open`, or falls back to `execvp`. Waits 280 ms for the window to take focus. No shell is involved. |
+| `key` | `combo: string` | Presses a key or chord: `Return`, `Escape`, `Tab`, arrows, F1–F12, `super`, `ctrl+l`, `alt+Tab`, `ctrl+c`, etc. |
+| `type` | `text: string` | Types literal text into the focused window using the US keymap; non-ASCII text uses `wl-copy` + `ctrl+v`. |
+| `click` | `x, y: number`, `button?: left\|right\|middle`, `clicks?: 1\|2` | Animates the cursor from its current position to logical desktop pixel `(x, y)` (45–150 ms smoothstep, 4–18 steps), then clicks. Fractional coordinates in `(0,1]` are treated as screen fractions and scaled. |
+| `click_text` | `text: string` | Runs OCR on the current screen (overlay masked out), matches the text with exact/partial token matching and filler-word stripping, then animates the cursor there and clicks. |
+| `look` | none | Returns the active OCR text lines with logical `(x,y)` centers and screen size. |
+| `scroll` | `dy: number` | Scrolls at the pointer (`REL_WHEEL`, positive = down, clamped to ±25 notches). |
+| `done` | `reply: string` | Finishes the task; `reply` is shown in the notch overlay. Used directly for questions and small talk. |
+
+The loop runs at most `KILO_MAX_STEPS` (default 6) model steps. After every
+tool execution the cached OCR index is invalidated; the next `look` or
+`click_text` re-captures and re-runs OCR.
+
+### System prompt contract
+
+- Questions/math/small talk: call `done(reply)` only, never open apps.
+- Computer tasks: put actions and `done` in one reply, in order.
+- Never invent coordinates; use `look`/`click_text` first.
+- Finish every task with `done`.
+
+## 6. Input injection
+
+Two virtual devices are created through `/dev/uinput` at startup and destroyed
+on exit:
+
+- **Absolute pointer**: `ABS_X 0..width-1`, `ABS_Y 0..height-1` (logical
+  compositor pixels, 1536×864 on the 1.25-scaled 1920×1080 test display),
+  `BTN_LEFT/RIGHT/MIDDLE`, `REL_WHEEL/REL_HWHEEL`.
+- **Keyboard**: all evdev key codes 1..255, US QWERTY mapping with explicit
+  letter/key tables (evdev codes are scan-order, not alphabetic), Shift
+  handling for uppercase/symbols, and modifier combinations.
+
+Software cursor position is tracked by `Input` (starts at screen center) so
+every click visibly travels from the previous location. KWin draws the cursor
+and delivers events to native Wayland and XWayland windows; verified clicks,
+typing, combinations and Escape on X11 and Qt/KDE apps.
+
+## 7. Screen perception
+
+- **Capture**: `org.kde.KWin.ScreenShot2.CaptureActiveScreen` on
+  `/org/kde/KWin/ScreenShot2`, passing a `memfd` through
+  `GUnixFDList`. Returns raw RGBA at logical resolution (~20 ms D-Bus + read).
+- `include-cursor: true` is supported for verification.
+- **OCR**: raw RGBA → PNG via `ffmpeg` → `tesseract --psm 6 tsv`. TSV words
+  with confidence ≥ 35 are grouped by `(block, paragraph, line)`, merged into
+  lines, and sorted top-to-bottom. The overlay rectangle is painted black
+  before OCR so the assistant never reads its own reply.
+- **Matching**: tokens are lowercased alphanumeric; filler words (`the`,
+  `button`, `says`, `click`, …) are stripped from the query; lines are scored
+  by exact token runs first, then partial token matches, then missing tokens;
+  the bounding box of the matched words becomes the click target.
+- **Vision models**: the gateway's free vision path was unavailable during
+  development (provider-side "content safety screening is temporarily
+  unavailable" for every image). The design is OCR-first and local; image
+  grounding can be added behind a flag if the gateway recovers.
+
+## 8. Overlay
+
+- GTK4 window on the Wayland overlay layer via `gtk4-layer-shell`
+  (`layer=overlay`, anchor TOP, centered, no keyboard interaction, namespace
+  `vox-notch`, exclusive zone 0, 680 px minimum width).
+- Dark rounded-bottom pill with a phase dot/label and one-line/wrapped reply:
+  - `● LISTENING` green — idle, showing the last reply.
+  - `● HEARING…` blue — speech detected, utterance being collected.
+  - `● THINKING…` amber — request in flight (shows "understanding…"/"deciding…").
+  - `● ACTING` purple — shows the current action, e.g. `launch "calculator"`.
+- The worker thread updates `UiModel` (mutex-protected); the GTK main loop
+  polls at 40 Hz and updates labels/classes and the overlay rectangle used for
+  OCR masking. The window never takes focus.
+
+## 9. Configuration
+
+| Env var | Default | Meaning |
+| --- | --- | --- |
+| `KILO_BASE_URL` | `https://ai-gateway.kilo.ai/api/v1` | Gateway base URL |
+| `KILO_API_KEY` | unset | Optional Bearer token for higher limits/paid models |
+| `KILO_MODEL` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | Main model (audio + tools) |
+| `KILO_STT_MODEL` | same as `KILO_MODEL` | Model used by `--stt` |
+| `KILO_MAX_STEPS` | `6` | Agent loop limit |
+| `KILO_TIMEOUT_S` | unset | Optional request timeout in seconds; unset waits indefinitely (good for slow links and local inference) |
+| `PULSE_SOURCE` | system default | Set to `kilo_test.monitor` for E2E replay through a null sink |
+
+### CLI modes
+
+| Command | Purpose |
+| --- | --- |
+| `vox-notch` | Continuous listening, voice tasks forever |
+| `vox-notch --task "text"` | Text task, one-shot |
+| `vox-notch --once file.wav` | One utterance WAV → VAD → agent |
+| `vox-notch --wavs a.wav,b.wav` | Several WAV utterances back-to-back |
+| `vox-notch --stt file.wav` | Transcribe a WAV via the gateway |
+| `vox-notch --vad file.wav` | Print VAD speech segments |
+| `vox-notch --ocr` | Print OCR text lines and rectangles |
+| `--linger <ms>` | Keep the overlay after the reply (default 600) |
+
+### User install
+
+`scripts/install-user.sh [--autostart]` installs for the current user
+without root:
+
+- binary: `~/.local/lib/vox-notch/vox-notch`; launchers:
+  `~/.local/bin/vox-notch` (loads optional `~/.config/vox-notch/env`, logs a
+  live session to `~/.local/state/vox-notch/vox-notch.log`, rotating at
+  1 MiB) and `~/.local/bin/vox-notch-stop` (`pkill -x vox-notch` + desktop
+  notification).
+- app launcher entries `vox-notch.desktop` (VoxNotch) and
+  `vox-notch-stop.desktop` (Stop VoxNotch), icon
+  `vox-notch.svg`. Login autostart (`~/.config/autostart/vox-notch.desktop`)
+  is off by default, enabled only with `--autostart`, and removed otherwise.
+- one live listener per user via a non-blocking `flock` on
+  `$XDG_RUNTIME_DIR/vox-notch-<uid>.lock`; a second live launch logs
+  `ALREADY running` and exits 0. One-shot CLI modes do not take the lock.
+
+## 10. Failure handling
+
+| Failure | Behavior |
+| --- | --- |
+| Free-tier rate limit (`PROMOTION_MODEL_LIMIT_REACHED`) | Fast, friendly overlay reply: "Kilo free limit reached. Set KILO_API_KEY or try again later." Logs the raw gateway error. |
+| Other gateway error | Shown in overlay as `Model error: <message>`; transient errors are retried once after 180 ms; dropped `reasoning` is retried automatically. |
+| `curl` failure / non-JSON | Captured stderr/exit status surfaced the same way. |
+| `launch` failure | `gtk-launch` exit code checked; falls back to `execvp`; error returned to the model as tool result. |
+| `click_text` text absent | Returns OCR lines (up to ~900 chars) as the tool result so the model can retry with another label; nothing is clicked. |
+| OCR/capture failure | `look` returns empty/error text; the session continues. |
+| Microphone capture ends | Live loop restarts `parecord` after 200 ms. |
+| Second live launch | Single-instance `flock` makes it log `ALREADY running` and exit 0 without touching the running listener. |
+| Unknown tool or bad arguments | Error string returned to the model; the loop continues. |
+
+## 11. Security and privacy
+
+- No shell invocation anywhere: `fork` + `execvp` with argv arrays; URLs and
+  app targets are passed as single arguments. `gtk-launch` uses desktop IDs.
+- Tool arguments and gateway responses are treated as untrusted: types are
+  validated, coordinates clamped to the screen, clicks limited to 1–2, scroll
+  limited to ±25.
+- Only the microphone utterance is uploaded to the gateway. Screenshots stay
+  local; no image is sent.
+- Rate-limit/error strings are trimmed before display.
+- The virtual devices exist only while the process runs; execution stops on
+  process exit.
+
+## 12. Latency budget and measurements
+
+Test machine: Fedora 44, KDE Plasma 6 Wayland, 1920×1080 at 1.25 scale
+(logical 1536×864), `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` with
+reasoning disabled, gateway over the network.
+
+| Stage | Measured |
+| --- | --- |
+| `parecord` first audio frame | ~90 ms after start |
+| VAD end-of-speech hangover | 360 ms (by design) |
+| Audio + tools → tool calls | 1.51–1.79 s (one round trip, includes `launch`/`type`/`done`) |
+| Text + tools → tool calls | 0.79–1.43 s typical; outliers 3–4.3 s observed |
+| `launch` (gtk-launch + 280 ms focus settle) | 369–375 ms (was 5.3 s before launcher fix) |
+| `type` ("hello world 123", 15 chars) | 33–92 ms |
+| Animated click (incl. cursor travel) | 60–170 ms |
+| KWin capture (D-Bus + raw read) | ~20 ms |
+| OCR full screen (`--psm 6`) | 0.76–0.91 s (prefetched under LLM wait) |
+| Frame encode (ffmpeg PNG/JPEG) | ~90–115 ms |
+| **Voice "Open calculator" → launched + reply** | **1.89 s** end-of-speech → reply (batch: launch + done) |
+| **Voice "What is two plus two?" → reply "4"** | **1.64 s** |
+| **Voice "Type hello world…" → typed + reply** | **2.22 s** |
+| **Voice "Click the button that says PRESS ME" → clicked + reply** | **3.55 s** (two model round trips; OCR hidden by prefetch, click step 68 ms) |
+| **Text "Open calculator and calculate 12 times 8" → KCalc shows 96 + reply** | **1.84 s** (one round trip with 3 batched calls) |
+
+## 13. Local backend benchmark (llama.cpp, LFM3-Omni-2B)
+
+Goal: an offline alternative that accepts audio and supports tool calling.
+Benchmarked `LiquidAI/LFM3-Omni-2B-GGUF` (`LFM3-Omni-2B-Q4_K_M.gguf`, 1.1 GB
++ `mmproj-LFM3-Omni-2B-Q8_0.gguf`, 484 MB) with `llama-server` b12679
+(`af5c583`) on the test machine (Ryzen 5 7520U 4C/8T, 14 GB shared RAM,
+Radeon 610M iGPU, Vulkan RADV).
+
+```bash
+llama-server -m LFM3-Omni-2B-Q4_K_M.gguf -mm mmproj-LFM3-Omni-2B-Q8_0.gguf \
+  --host 127.0.0.1 --port 8080 -c 4096 --jinja --temp 0 \
+  -dev Vulkan0 -ngl 99 --reasoning off
+KILO_BASE_URL=http://127.0.0.1:8080/v1 KILO_MODEL=lfm3 ./build/vox-notch ...
+```
+
+CPU mode uses `-dev none -ngl 0`. The app needs no code changes to talk to
+it; `KILO_TIMEOUT_S` stays unset so slow requests are not cut off.
+
+| Measurement | CPU (`-ngl 0`) | Vulkan0 (`-ngl 99`) |
+| --- | --- | --- |
+| Cold prompt processing (789–976 tokens) | 12.4–15.2 s (~65 tok/s) | 5.5–6.5 s (~143–151 tok/s) |
+| Cached prompt continuation | 0.4–0.5 s | 0.4–0.5 s |
+| Token generation | ~18–20 tok/s | ~11 tok/s |
+| Warm text model round trip | 0.9–1.8 s | 1.2–2.3 s |
+| Cold first task (QA) | 12.4 s | 6.9–7.2 s |
+| Raw ASR fixture (`--stt`) | 1.5 s | 1.1–2.2 s |
+
+Tool calling and accuracy findings:
+
+- The 8-tool schema works, but `tool_choice: "required"` biases the small
+  model toward the wrong tool (QA calls `look`/`launch`). `"auto"` is correct
+  only with a short LFM-specific system prompt: QA → `done`, "Open calculator"
+  → `launch`, "Type hello world" → `type`.
+- With the app's gateway prompt and `"auto"`, QA returned the literal text
+  `done("4")` instead of a tool call, and "Open calculator" called `launch`
+  then needed a second round trip to finish.
+- `espeak-ng` ASR fixture errors: "Open calculator." correct; `qa_math.wav`
+  heard as "One is two plus two."; `type_hello.wav` as "I, the low world,
+  into the focused window."; `click_press_me.wav` as "Click my button, that
+  says press me.".
+- Voice E2E with the LFM-specific prompt: "Open calculator" misheard as
+  arithmetic and looped typing `type("5 * 4")` until `KILO_MAX_STEPS`
+  (9.9–13.5 s, no completion); "Type hello world" called `look` then replied
+  with OCR text instead of typing; "Click … PRESS ME" emitted an invalid
+  coordinate (`click(500, 900)`) and never wrote the fixture marker.
+
+Verdict: LFM3-Omni-2B is not a reliable drop-in local backend on this
+hardware. Cold prefill is 5.5–15 s, generation is ~11 tok/s on Vulkan, ASR
+mangles task phrasing, and tool-call formatting is prompt-fragile. The Kilo
+gateway remains the default. Next local candidates: split `whisper.cpp`
+(base/small) STT + a small text tool-calling planner (e.g. Qwen3 0.6B/1.7B),
+or EdgeIn-Omni-2B, with a configurable system-prompt/`tool_choice` override
+added only once one of them passes the voice fixtures.
+
+## 14. E2E test plan and evidence
+
+| Test | Method | Observed result |
+| --- | --- | --- |
+| Unit selftest | `./build/vox-selftest` | `SELFTEST PASSED` — WAV layout, VAD two-utterance segmentation, noise rejection, short-blip rejection, OCR matching including filler words |
+| VAD on fixture | `./build/vox-notch --vad tests/fixtures/open_calculator.wav` | `SEGMENT 1 start_ms=20 end_ms=1660 dur_ms=1400`, `SEGMENTS 1` |
+| Voice launch app | `--once tests/fixtures/open_calculator.wav`, espeak-ng audio via gateway | `launch(calculator)` + `done("Opened calculator.")` in one reply; KCalc process/window observed; overlay screenshot shows reply |
+| Voice typing | xlog2 X11 event logger focused, `--once tests/fixtures/type_hello.wav` | xlog2 log: `KEY keysym=h…d` spelling `hello world`; `type` + `done` batched; total 2.22 s |
+| Voice OCR click | GTK4 fixture window with `PRESS ME` button writing a marker file; `--once click_press_me.wav` | OCR matched `PRESS ME`, animated click at button, marker file written; total 3.55 s |
+| Multi-step text task | `--task "Open calculator and calculate 12 times 8."` | `launch` + `type("12*8")` + `done("96")` in one round trip; screenshot shows KCalc display 96; total 1.84 s |
+| Q&A overlay | `--task "What is 2 + 2?"` | `done("4")` in 0.98 s; screenshot shows notch with `4` |
+| Continuous live listening | `PULSE_SOURCE=kilo_test.monitor vox-notch`, two espeak fixtures played via `paplay -d kilo_test` | One process logged two separate VAD utterances: calculator launched + reply, then next utterance answered "4"; capture restarted and ready after each task |
+| Cursor visibility | KWin capture with `include-cursor: true` after animated click | Cursor arrow visible inside the target X11 window at the clicked coordinates; xlog2 reports root 875,500 for logical 700,400 (×1.25 physical) |
+| Rate-limit handling | Exhaust anonymous free quota | Overlay shows concise limit message; raw error logged |
+| Focus isolation | Overlay shown during typing/click tests | Keyboard/click events land in the targeted window; overlay never takes focus |
+
+Not yet verified/known limits:
+
+- Free gateway vision (image input) is rejected upstream; text+OCR is used.
+- `wl-copy` clipboard path for non-ASCII typing is implemented but not
+  exercised E2E.
+- Super/Alt+Tab combinations share the same modifier code path as verified
+  Ctrl/Shift combos but were not individually asserted E2E.
+- The screen recording of actual cursor motion was not captured as video;
+  motion is verified by code plus cursor-included screenshots at targets.
+
+## 15. Known limitations and improvement backlog
+
+1. **Free-tier limits.** Anonymous gateway requests hit
+   `PROMOTION_MODEL_LIMIT_REACHED` after a session of heavy use; the gateway
+   asks users to sign up for a key (about 2 minutes). Set `KILO_API_KEY` or
+   wait for the quota window. A background retry/cooldown indicator could be
+   added.
+2. **OCR is slower than capture.** ~0.8 s per full-screen pass; prefetch hides
+   it while the model thinks. A cropped/reduced-resolution fast path or a
+   native OCR library would cut it further. OCR quality depends on contrast and
+   font size (`--psm 6` fixed button labels that `--psm 11` mangled).
+3. **No screen grounding for coordinate clicks without OCR text.** Models must
+   use `look`/`click_text`; free vision is unavailable upstream.
+4. **Single monitor, KDE/KWin specific.** Capture uses KWin ScreenShot2; other
+   Wayland compositors need a portal fallback.
+5. **Latency variance from the gateway.** Same prompt/model ranges from ~0.8 s
+   to 4.3 s occasionally; batching all calls into one reply is the main
+   mitigation.
+6. **Model prompt sensitivity.** The omni model sometimes answers a typing
+   request with `done` containing the text; few-shot prompt examples and
+   explicit tool naming reduced but do not eliminate this.
+7. **Graceful shutdown.** SIGTERM exits immediately (uinput device and
+   `parecord` are cleaned up by fd closure); an explicit signal handler that
+   restores listening state/UI could be added.
+8. **Placeholder protocol coverage.** Scrolling and non-ASCII paste paths need
+   dedicated E2E fixtures.
+9. **No viable offline model yet.** LFM3-Omni-2B on llama.cpp is too slow
+   cold, weak at ASR and prompt-fragile at tool calling (see §13). Next:
+   evaluate a split `whisper.cpp` + small text planner, or EdgeIn-Omni-2B.
+
+## 16. Changelog
+
+- **2026-12-19 — v0.1**
+  - Initial C++20 implementation: live VAD capture, Kilo audio+tools client,
+    uinput pointer/keyboard with animated cursor, KWin screenshot + OCR with
+    text matching, GTK4 layer-shell notch overlay, agent tool loop.
+  - Removed interactive KWin `queryWindowInfo` usage (blocks and prompts);
+    replaced launch verification with a 280 ms focus settle.
+  - Fixed evdev letter key mapping (scan-order table, not `KEY_A + offset`).
+  - Fixed `parecord` pipe direction bug that broke live listening.
+  - Fixed `gtk-launch` 5 s hang by waiting on the launcher process with stdio
+    detached.
+  - Switched OCR to `--psm 6`, added filler-word-tolerant matching and
+    speculative OCR prefetch during model latency.
+  - Added rate-limit friendly error handling, `--ocr` diagnostic mode, and
+    `tests/test_window.cpp` fixture.
+  - Removed fixed model request timeouts; `KILO_TIMEOUT_S` is opt-in.
+  - Benchmarked LFM3-Omni-2B locally via llama.cpp (CPU and Vulkan): tool
+    calling works only with a short prompt and `tool_choice: auto`; ASR and
+    multi-step reliability are insufficient, so the gateway stays default
+    (§13).
+  - Added `scripts/install-user.sh` (user-local install, app launcher entries,
+    optional login autostart off by default, env file, log rotation), a
+    single-instance lock for live mode, and a 200 ms capture warmup skip so the
+    stream startup transient no longer trips the VAD.

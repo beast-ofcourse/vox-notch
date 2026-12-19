@@ -1,0 +1,426 @@
+#include "agent.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+#include "audio.hpp"
+#include "proc.hpp"
+#include "util.hpp"
+
+namespace {
+
+using namespace std::chrono_literals;
+
+std::string lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+// Runs a short-lived launcher, waits for it to exit (stdio detached so daemonized
+// children cannot hold pipes open), and returns its exit code or -1 on timeout.
+int run_launcher(const std::vector<std::string>& argv, int timeout_ms) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+        }
+        std::vector<char*> args;
+        for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    int status = 0;
+    for (;;) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            if (WIFEXITED(status)) return WEXITSTATUS(status);
+            return 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        }
+        if (r < 0 && errno != EINTR) return -1;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            return -1;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+}
+
+bool spawn_detached(const std::vector<std::string>& argv, std::string* err = nullptr) {
+    int ep[2];
+    if (pipe2(ep, O_CLOEXEC) != 0) {
+        if (err) *err = std::strerror(errno);
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (err) *err = std::strerror(errno);
+        close(ep[0]);
+        close(ep[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(ep[0]);
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+        }
+        std::vector<char*> args;
+        for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        int e = errno;
+        ssize_t ig = write(ep[1], &e, sizeof e);
+        (void)ig;
+        _exit(127);
+    }
+    close(ep[1]);
+    int child_errno = 0;
+    ssize_t n;
+    do {
+        n = read(ep[0], &child_errno, sizeof child_errno);
+    } while (n < 0 && errno == EINTR);
+    close(ep[0]);
+    if (n > 0) {
+        int st;
+        waitpid(pid, &st, 0);
+        if (err) *err = std::strerror(child_errno);
+        return false;
+    }
+    return true;
+}
+
+json tool_defs() {
+    return json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "launch"},
+           {"description", "Open an app (calculator, terminal, files, browser, settings) or a URL."},
+           {"parameters", {{"type", "object"}, {"properties", {{"target", {{"type", "string"}}}}}, {"required", {"target"}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "key"},
+           {"description", "Press a key or combo: super, Return, Escape, Tab, alt+Tab, ctrl+l, ctrl+c, F5, etc."},
+           {"parameters", {{"type", "object"}, {"properties", {{"combo", {{"type", "string"}}}}}, {"required", {"combo"}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "type"},
+           {"description", "Type literal text into the focused window."},
+           {"parameters", {{"type", "object"}, {"properties", {{"text", {{"type", "string"}}}}}, {"required", {"text"}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "click"},
+           {"description", "Move the mouse visibly to screen position x,y and click."},
+           {"parameters",
+            {{"type", "object"},
+             {"properties",
+              {{"x", {{"type", "number"}}},
+               {"y", {{"type", "number"}}},
+               {"button", {{"type", "string"}, {"enum", {"left", "right", "middle"}}}},
+               {"clicks", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2}}}}},
+             {"required", {"x", "y"}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "click_text"},
+           {"description", "Find visible text or a label on screen via OCR, then move the mouse there and click it."},
+           {"parameters", {{"type", "object"}, {"properties", {{"text", {{"type", "string"}}}}}, {"required", {"text"}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "look"},
+           {"description", "Read the screen: OCR all visible text with coordinates. Use when you need to see the screen."},
+           {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "scroll"},
+           {"description", "Scroll at the current pointer position. Positive dy scrolls down."},
+           {"parameters", {{"type", "object"}, {"properties", {{"dy", {{"type", "number"}}}}}, {"required", {"dy"}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "done"},
+           {"description", "Finish the task and show a short reply in the overlay. Also answer questions directly with done."},
+           {"parameters", {{"type", "object"}, {"properties", {{"reply", {{"type", "string"}}}}}, {"required", {"reply"}}}}}}},
+    });
+}
+
+std::string action_detail(const std::string& name, const json& args) {
+    if (!args.is_object() || args.empty()) return name;
+    std::string s;
+    if (name == "launch" && args.contains("target")) s = args["target"].dump();
+    else if (name == "key" && args.contains("combo")) s = args["combo"].dump();
+    else if (name == "type" && args.contains("text")) s = args["text"].dump();
+    else if (name == "click" && args.contains("x") && args.contains("y")) s = args["x"].dump() + ", " + args["y"].dump();
+    else if (name == "click_text" && args.contains("text")) s = args["text"].dump();
+    else if (name == "scroll" && args.contains("dy")) s = args["dy"].dump();
+    if (s.size() > 70) s = s.substr(0, 69) + "…";
+    return name + " " + s;
+}
+
+}  // namespace
+
+std::string Agent::system_prompt() {
+    return "You are the planner of a minimal, ultra-fast voice computer-use assistant on a KDE Plasma "
+           "Wayland desktop. The user's request arrives as speech audio (or text). Act immediately with "
+           "tool calls; never ask for confirmation and never write JSON as plain text.\n"
+           "Screen: " + std::to_string(screen_.width()) + "x" + std::to_string(screen_.height()) +
+           " logical pixels, origin top-left. Keyboard layout: US QWERTY.\n"
+           "Rules:\n"
+           "- Questions, facts, math, definitions, explanations and small talk need NO computer action: "
+           "call done(reply) with a short answer and no other tool. Never open apps to answer a question.\n"
+           "- For computer tasks, put the actions AND a final done(reply) call in the SAME reply (calls "
+           "run in order), so the task finishes in one round-trip. Only wait for tool results when a "
+           "later action depends on them (look/click_text results).\n"
+           "- launch(target) opens apps (calculator, terminal, files, browser, settings) or URLs, and "
+           "leaves the new window focused.\n"
+           "- key(combo) sends shortcuts: super, Return, Escape, Tab, alt+Tab, ctrl+l, ctrl+c, ctrl+v, F5. "
+           "type(text) types literal text into the focused window.\n"
+           "- Available apps: calculator (KCalc), terminal (Konsole), files (Dolphin), browser (Brave), "
+           "settings (System Settings).\n"
+           "- click(x,y) moves the cursor visibly to absolute integer pixel coordinates (NOT fractions "
+           "or percentages) and clicks. You cannot see the screen unless you call look() or "
+           "click_text(). Use click_text(\"label\") to click buttons, links or labels by their visible "
+           "text, and look() to read the screen with coordinates before using click(x,y). Never invent "
+           "coordinates.\n"
+           "- scroll(dy) scrolls at the pointer (positive = down).\n"
+           "Examples:\n"
+           "User: \"Open calculator\" -> launch(\"calculator\"), done(\"Opened calculator.\")\n"
+           "User: \"Type hello world into the terminal\" -> type(\"hello world\"), done(\"Typed it.\")\n"
+           "User: \"What is 2 + 2?\" -> done(\"4\")\n"
+           "- Always finish with done(reply); reply is shown to the user in the notch overlay.";
+}
+
+void Agent::run_audio(const std::vector<int16_t>& pcm) {
+    std::string wav = make_wav(pcm);
+    klog("AGENT start mode=audio audio_ms=%.0f", pcm.size() * 1000.0 / kSampleRate);
+    json content = json::array({
+        {{"type", "input_audio"},
+         {"input_audio", {{"data", base64_encode(wav.data(), wav.size())}, {"format", "wav"}}}},
+    });
+    run_loop(content, "audio");
+}
+
+void Agent::run_text(const std::string& task) {
+    klog("AGENT start mode=text");
+    run_loop("Task: " + task, "text");
+}
+
+void Agent::run_loop(const json& user_content, const char* mode) {
+    double t0 = now_ms();
+    json messages = json::array();
+    messages.push_back({{"role", "system"}, {"content", system_prompt()}});
+    messages.push_back({{"role", "user"}, {"content", user_content}});
+    json tools = tool_defs();
+    std::string final_reply = "Done.";
+
+    // Speculatively OCR the screen while the model is thinking: screen-reading
+    // tasks then skip the ~0.8 s OCR step entirely.
+    std::thread prefetch([&] { screen_.index(ui_.overlay_rect(), true); });
+
+    for (int step = 0; step < cfg_.max_steps; ++step) {
+        ui_.set_phase(Phase::Thinking, step == 0 ? "understanding…" : "deciding…");
+        ChatResult r = kilo_.chat(messages, &tools, "auto", 420);
+        klog("CHAT mode=%s step=%d ms=%ld calls=%zu%s%s", mode, step, r.ms, r.tool_calls.size(),
+             r.error.empty() ? "" : " error=", r.error.c_str());
+        if (!r.error.empty()) {
+            std::string low = lower(r.error);
+            if (low.find("sign up for free") != std::string::npos ||
+                low.find("promotion_model_limit_reached") != std::string::npos ||
+                low.find("rate_limit") != std::string::npos) {
+                final_reply = "Kilo free limit reached. Set KILO_API_KEY or try again later.";
+            } else {
+                final_reply = "Model error: " + r.error;
+            }
+            break;
+        }
+        if (r.tool_calls.empty()) {
+            std::string c = trim(r.content);
+            final_reply = c.empty() ? "Done." : c;
+            break;
+        }
+        json tcs = json::array();
+        for (const auto& tc : r.tool_calls) {
+            tcs.push_back({{"id", tc.id},
+                           {"type", "function"},
+                           {"function", {{"name", tc.name}, {"arguments", tc.args.empty() ? "{}" : tc.args}}}});
+        }
+        messages.push_back({{"role", "assistant"}, {"content", r.content}, {"tool_calls", tcs}});
+
+        if (prefetch.joinable()) prefetch.join();
+        bool done = false;
+        std::string reply;
+        for (const auto& tc : r.tool_calls) {
+            json args = json::object();
+            bool args_ok = true;
+            if (!tc.args.empty()) {
+                args = json::parse(tc.args, nullptr, false);
+                if (args.is_discarded() || !args.is_object()) args_ok = false;
+            }
+            std::string brief = args_ok ? args.dump() : tc.args;
+            if (brief.size() > 160) brief.resize(160);
+            klog("TOOL %s %s", tc.name.c_str(), brief.c_str());
+            ui_.set_phase(Phase::Acting, args_ok ? action_detail(tc.name, args) : tc.name);
+            double tt0 = now_ms();
+            std::string result = args_ok ? execute_tool(tc.name, args, done, reply)
+                                         : "error: tool arguments must be a JSON object";
+            screen_.invalidate();
+            std::string shown = result.size() > 180 ? result.substr(0, 180) + "…" : result;
+            klog("TOOL_RESULT %s ms=%.0f %s", tc.name.c_str(), now_ms() - tt0, shown.c_str());
+            messages.push_back({{"role", "tool"}, {"tool_call_id", tc.id}, {"content", result}});
+            if (done) {
+                final_reply = reply.empty() ? "Done." : reply;
+                break;
+            }
+        }
+        if (done) break;
+        if (step + 1 >= cfg_.max_steps) final_reply = "Stopped after " + std::to_string(cfg_.max_steps) + " steps.";
+    }
+
+    if (prefetch.joinable()) prefetch.join();
+    ui_.set_reply(final_reply);
+    ui_.set_phase(Phase::Listening, "");
+    klog("REPLY %s", final_reply.c_str());
+    klog("AGENT done mode=%s total_ms=%.0f", mode, now_ms() - t0);
+}
+
+std::string Agent::launch_target(const std::string& raw) {
+    std::string target = trim(raw);
+    if (target.empty()) return "error: target is required";
+    std::string low = lower(target);
+    bool ok = false;
+    std::string how;
+    std::string last_err;
+
+    if (low.rfind("http://", 0) == 0 || low.rfind("https://", 0) == 0 || low.rfind("www.", 0) == 0) {
+        std::string url = low.rfind("www.", 0) == 0 ? "https://" + target : target;
+        ok = spawn_detached({"xdg-open", url}, &last_err);
+        how = "xdg-open";
+    } else {
+        static const std::map<std::string, std::string> aliases = {
+            {"calculator", "org.kde.kcalc"}, {"calc", "org.kde.kcalc"}, {"kcalc", "org.kde.kcalc"},
+            {"terminal", "org.kde.konsole"}, {"konsole", "org.kde.konsole"}, {"console", "org.kde.konsole"},
+            {"shell", "org.kde.konsole"},
+            {"files", "org.kde.dolphin"}, {"file manager", "org.kde.dolphin"},
+            {"filemanager", "org.kde.dolphin"}, {"dolphin", "org.kde.dolphin"}, {"explorer", "org.kde.dolphin"},
+            {"settings", "systemsettings"}, {"system settings", "systemsettings"},
+            {"browser", "brave-browser"}, {"web browser", "brave-browser"}, {"brave", "brave-browser"},
+            {"internet", "brave-browser"},
+        };
+        auto it = aliases.find(low);
+        if (it != aliases.end()) target = it->second;
+        int rc = run_launcher({"gtk-launch", target}, 1500);
+        if (rc == 0) {
+            ok = true;
+            how = "gtk-launch";
+        } else {
+            last_err = "gtk-launch exit " + std::to_string(rc);
+            std::string werr;
+            if (spawn_detached({target}, &werr)) {
+                ok = true;
+                how = "exec";
+            } else {
+                last_err += "; exec: " + werr;
+            }
+        }
+    }
+    if (!ok) return "error: could not launch '" + raw + "'" + (last_err.empty() ? "" : ": " + last_err);
+
+    std::this_thread::sleep_for(280ms);
+    return "ok: launched " + raw + " via " + how;
+}
+
+std::string Agent::execute_tool(const std::string& name, const json& args, bool& done, std::string& reply) {
+    if (name == "launch") {
+        if (!args.contains("target") || !args["target"].is_string())
+            return "error: target (string) is required";
+        return launch_target(args["target"].get<std::string>());
+    }
+    if (name == "key") {
+        if (!args.contains("combo") || !args["combo"].is_string())
+            return "error: combo (string) is required";
+        std::string combo = args["combo"].get<std::string>();
+        std::string err = input_.key(combo);
+        return err.empty() ? "ok: pressed " + combo : "error: " + err;
+    }
+    if (name == "type") {
+        if (!args.contains("text") || !args["text"].is_string())
+            return "error: text (string) is required";
+        std::string text = args["text"].get<std::string>();
+        input_.type_text(text);
+        return "ok: typed " + std::to_string(text.size()) + " chars";
+    }
+    if (name == "click") {
+        if (!args.contains("x") || !args.contains("y") || !args["x"].is_number() || !args["y"].is_number())
+            return "error: numeric x and y are required";
+        double xd = args["x"].get<double>();
+        double yd = args["y"].get<double>();
+        if (xd > 0.0 && yd > 0.0 && xd <= 1.0 && yd <= 1.0 &&
+            (xd != std::floor(xd) || yd != std::floor(yd))) {
+            xd *= screen_.width();
+            yd *= screen_.height();
+        }
+        int x = static_cast<int>(std::lround(xd));
+        int y = static_cast<int>(std::lround(yd));
+        std::string button = args.value("button", "left");
+        if (button != "left" && button != "right" && button != "middle") button = "left";
+        int clicks = args.value("clicks", 1);
+        input_.click(x, y, button, clicks);
+        return "ok: clicked " + std::to_string(x) + "," + std::to_string(y);
+    }
+    if (name == "click_text") {
+        if (!args.contains("text") || !args["text"].is_string())
+            return "error: text (string) is required";
+        std::string query = args["text"].get<std::string>();
+        const ScreenIndex& idx = screen_.index(ui_.overlay_rect(), !screen_.cache_valid());
+        klog("OCR ms=%ld lines=%zu query=%s", idx.ms, idx.lines.size(), query.c_str());
+        TextMatch m = Screen::find_text(idx, query);
+        if (!m.found) {
+            std::string vis = Screen::format_lines(idx, 900);
+            return "error: text \"" + query + "\" not found on screen. Visible lines (x,y: text):\n" +
+                   (vis.empty() ? "(no text detected)" : vis);
+        }
+        input_.click(m.x, m.y, "left", 1);
+        return "ok: clicked \"" + m.text + "\" at " + std::to_string(m.x) + "," + std::to_string(m.y);
+    }
+    if (name == "look") {
+        const ScreenIndex& idx = screen_.index(ui_.overlay_rect(), !screen_.cache_valid());
+        klog("OCR ms=%ld lines=%zu query=<look>", idx.ms, idx.lines.size());
+        if (idx.lines.empty())
+            return "Screen " + std::to_string(idx.w) + "x" + std::to_string(idx.h) + ": no text detected";
+        return "Screen " + std::to_string(idx.w) + "x" + std::to_string(idx.h) +
+               " visible text lines (x,y: text):\n" + Screen::format_lines(idx);
+    }
+    if (name == "scroll") {
+        if (!args.contains("dy") || !args["dy"].is_number())
+            return "error: numeric dy is required";
+        int dy = static_cast<int>(std::lround(args["dy"].get<double>()));
+        input_.scroll(dy);
+        return "ok: scrolled " + std::to_string(dy);
+    }
+    if (name == "done") {
+        reply = args.value("reply", "");
+        if (!args.contains("reply") || !args["reply"].is_string()) reply = "";
+        reply = trim(reply);
+        done = true;
+        return "ok: task finished";
+    }
+    return "error: unknown tool '" + name + "'";
+}

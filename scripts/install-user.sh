@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Installs VoxNotch for the current user (no root needed).
+# Usage: scripts/install-user.sh [--autostart]
+set -euo pipefail
+
+AUTOSTART=0
+for arg in "$@"; do
+    case "$arg" in
+        --autostart) AUTOSTART=1 ;;
+        *) echo "usage: $0 [--autostart]" >&2; exit 2 ;;
+    esac
+done
+
+cd "$(dirname "$0")/.."
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build build -j"$(nproc)" >/dev/null
+
+BIN_DIR="$HOME/.local/bin"
+LIB_DIR="$HOME/.local/lib/vox-notch"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+APPS_DIR="$DATA_DIR/applications"
+ICON_DIR="$DATA_DIR/icons/hicolor/scalable/apps"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+CONF_DIR="$CONFIG_HOME/vox-notch"
+AUTOSTART_DIR="$CONFIG_HOME/autostart"
+mkdir -p "$BIN_DIR" "$LIB_DIR" "$APPS_DIR" "$ICON_DIR" "$CONF_DIR" "$AUTOSTART_DIR"
+
+install -m 0755 build/vox-notch "$LIB_DIR/vox-notch"
+install -m 0644 assets/vox-notch.svg "$ICON_DIR/vox-notch.svg"
+
+cat >"$BIN_DIR/vox-notch" <<'EOF'
+#!/bin/sh
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/vox-notch/env"
+if [ -r "$CONF" ]; then
+    set -a
+    . "$CONF"
+    set +a
+fi
+APP="$HOME/.local/lib/vox-notch/vox-notch"
+if [ "$#" -gt 0 ]; then
+    exec "$APP" "$@"
+fi
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/vox-notch"
+mkdir -p "$STATE"
+LOG="$STATE/vox-notch.log"
+if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 1048576 ]; then
+    mv -f "$LOG" "$LOG.old"
+fi
+exec "$APP" >>"$LOG" 2>&1
+EOF
+chmod 0755 "$BIN_DIR/vox-notch"
+
+cat >"$BIN_DIR/vox-notch-stop" <<'EOF'
+#!/bin/sh
+if pkill -x vox-notch 2>/dev/null; then
+    msg="Stopped."
+else
+    msg="Not running."
+fi
+if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "VoxNotch" "VoxNotch" "$msg" || true
+fi
+EOF
+chmod 0755 "$BIN_DIR/vox-notch-stop"
+
+if [ ! -e "$CONF_DIR/env" ]; then
+    cat >"$CONF_DIR/env" <<'EOF'
+# Optional settings for VoxNotch. Restart it after editing.
+# KILO_API_KEY=your_key_here
+# KILO_MODEL=nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+EOF
+fi
+
+cat >"$APPS_DIR/vox-notch.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=VoxNotch
+Comment=Listen for voice tasks and control the desktop
+Exec="$BIN_DIR/vox-notch"
+Icon=vox-notch
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+EOF
+
+cat >"$APPS_DIR/vox-notch-stop.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Stop VoxNotch
+Comment=Stop the listening assistant
+Exec="$BIN_DIR/vox-notch-stop"
+Icon=process-stop
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+EOF
+
+if [ "$AUTOSTART" = 1 ]; then
+    cat >"$AUTOSTART_DIR/vox-notch.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=VoxNotch
+Comment=Start listening for voice tasks at login
+Exec="$BIN_DIR/vox-notch"
+Icon=vox-notch
+Terminal=false
+Hidden=false
+X-GNOME-Autostart-enabled=true
+EOF
+else
+    rm -f "$AUTOSTART_DIR/vox-notch.desktop"
+fi
+
+for f in "$APPS_DIR/vox-notch.desktop" "$APPS_DIR/vox-notch-stop.desktop"; do
+    if command -v desktop-file-validate >/dev/null 2>&1; then
+        desktop-file-validate "$f"
+    fi
+done
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+fi
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+    kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
+fi
+
+if [ "$AUTOSTART" = 1 ]; then
+    echo "Installed. Starts automatically at login."
+else
+    echo "Installed. Autostart at login is off."
+fi
+echo "Launch: $BIN_DIR/vox-notch"
+echo "Stop:   $BIN_DIR/vox-notch-stop"
+echo "Log:    ${XDG_STATE_HOME:-$HOME/.local/state}/vox-notch/vox-notch.log"
